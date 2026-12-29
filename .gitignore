@@ -33,6 +33,7 @@ __pycache__/
 *.dylib
 *.o
 *.a
+*.egg-info/
 build/
 .pytest_cache/
 .ruff_cache/

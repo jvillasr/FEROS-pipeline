@@ -8,12 +8,10 @@ os.environ.setdefault("MPLCONFIGDIR", str(_REPO_ROOT / ".matplotlib-cache"))
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
 
 from pylab import *
 
 base = str(_REPO_ROOT) + '/'
-sys.path.append(base+"utils/Correlation")
 sys.path.append(base+"utils/GLOBALutils")
 sys.path.append(base+"utils/OptExtract")
 sys.path.append(base+"utils/CCF")
@@ -25,9 +23,12 @@ ephemeris='DEc403'
 
 # ceres modules
 import ferosutils
-import correlation
+import detector
+import flat_field
 import GLOBALutils
-import Marsh
+from lamp_reference import (DIRECT_SOLVER, add_reference_arguments, check_wavelength_solver,
+                            CONSTRAINED_FIT, fibre_rms, select_reference)
+from profile_mode import add_profile_argument, prepare_profile_mode, SCALED
 
 # other useful modules
 import argparse
@@ -42,17 +43,14 @@ import scipy
 import scipy.interpolate
 from scipy import interpolate
 
-import statsmodels.api as sm
-lowess = sm.nonparametric.lowess
-
 # Recive input parameters
 parser = argparse.ArgumentParser()
 parser.add_argument('directorio')
-parser.add_argument('-avoid_plot', action="store_true", default=False)
+parser.add_argument('-avoid_plot', action="store_true", help='Accepted for compatibility with older commands.')
 parser.add_argument('-dirout',default='default')
 parser.add_argument('-calibdir',default='default')
-parser.add_argument('-do_class', action="store_true", default=False)
-parser.add_argument('-just_extract', action="store_true", default=False)
+parser.add_argument('-do_class', action="store_true", help='Unavailable while stellar cross-correlation is disabled.')
+parser.add_argument('-just_extract', action="store_true", help='Accepted for compatibility. Extraction is the standard workflow.')
 parser.add_argument('-npools', default=1)
 parser.add_argument('-o2do',default='all')
 parser.add_argument('-reffile',default='default')
@@ -60,14 +58,18 @@ parser.add_argument('-lamp',default='LAMP3')
 parser.add_argument('-binning',default=1)
 parser.add_argument('-use_astropy',default=True)
 parser.add_argument('-rmsmax',default=100)
+add_reference_arguments(parser)
+add_profile_argument(parser)
+detector.add_detector_arguments(parser)
 
 args   = parser.parse_args()
+if args.do_class:
+    parser.error('-do_class requires stellar cross-correlation, which is disabled for FEROS.')
+if args.barycentric_midpoint and not args.use_astropy:
+    parser.error('--barycentric-midpoint requires the Astropy correction.')
 dirin            = args.directorio
-avoid_plot       = args.avoid_plot
 dirout           = args.dirout
 calibdir         = args.calibdir
-DoClass          = args.do_class
-JustExtract      = args.just_extract
 npools           = int(args.npools)
 object2do        = args.o2do
 reffile          = args.reffile
@@ -84,7 +86,6 @@ force_thar_extract = False
 force_thar_wavcal  = False #set to True to force ThAr Wavelength calibrations
 force_tharxc       = False
 force_sci_extract  = False
-force_stellar_pars = False
 force_trace        = False
 dumpargon          = False
 force_spectral_file_build = True
@@ -135,20 +136,23 @@ external_calibdir = os.path.abspath(calibdir) != os.path.abspath(dirout)
 if external_calibdir and not os.access(calibdir,os.F_OK):
     raise SystemExit('external calibration directory does not exist: '+calibdir)
 
+if args.scale_profile_columns and not hasattr(GLOBALutils.Marsh, 'ObtainPScaled'):
+    raise SystemExit('Rebuild the Marsh extension before using --scale-profile-columns.')
+
 if not os.access(dirout,os.F_OK):
     os.system('mkdir '+dirout)
-if os.access(dirout+'proc',os.F_OK) and force_spectral_file_build:
-    os.system('rm -r '+dirout+'proc')
-os.system('mkdir '+dirout+'proc')
+
+try:
+    prepare_profile_mode(dirout, calibdir, args.scale_profile_columns)
+except ValueError as exc:
+    raise SystemExit(str(exc)) from exc
 
 print('Dirin and dirout directories:', dirin, dirout)
 print('Calibration products directory:', calibdir)
-f_res = open(dirout+'proc/'+'results.txt','w')
 
 if reffile == 'default':
     reffile = dirin+'reffile.txt'
 
-models_path = base+"data/COELHO_MODELS/R_40000b/"
 order_dir   = base+"feros/wavcals/"
 
 o0  = 8
@@ -166,6 +170,28 @@ print('\n')
 
 biases, flats, ThArNe_ref, ThAr_Ne_ref, simThAr_sci, simSky_sci, ThAr_ref_dates, \
         ThAr_Ne_ref_dates, darks, dark_times = ferosutils.FileClassify(dirin,log, lamp=lamp)
+calibration_frames = [*biases, *flats, *darks, *ThAr_Ne_ref]
+science_frames = [*simThAr_sci, *simSky_sci]
+try:
+    iers_hash = detector.configure_iers(args.iers_file, science_frames) if args.iers_file else None
+    if args.barycentric_midpoint:
+        from black_holes import (exposure_midpoint, feros_site, midpoint_correction,
+                                 record_midpoint, science_coordinates)
+        midpoints = {}
+        for frame in science_frames:
+            try:
+                science_header = pyfits.getheader(frame)
+                midpoints[frame] = exposure_midpoint(science_header, feros_site(science_header))
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ValueError(f'Invalid science timing or location in {frame}. {exc}') from exc
+    setup = None
+    if args.header_readout or args.saturation_aware_flats:
+        setup = detector.check_readouts(calibration_frames + science_frames, binning)
+        print("Verified detector settings", setup)
+    detector.prepare_detector(dirout, calibdir, setup, args.saturation_aware_flats, calibration_frames,
+                              header_readout=args.header_readout)
+except (OSError, KeyError, ValueError) as exc:
+    raise SystemExit(f"Detector or timing preflight failed. {exc}") from exc
 #ThAr_Ne_ref,ThAr_Ne_ref_dates = ThAr_Ne_ref[:8],ThAr_Ne_ref_dates[:8]
 if ( (os.access(calibdir+'Flat.fits',os.F_OK) == False)        or \
      (os.access(calibdir+'trace.pkl',os.F_OK) == False)        or \
@@ -183,7 +209,7 @@ if (pre_process == 1):
     print("\t\tGenerating Master calibration frames...")
     # median combine Biases
 
-    MasterBias, RO_bias, GA_bias = ferosutils.MedianCombine(biases) # (4096, 2048)
+    MasterBias, RO_bias, GA_bias = ferosutils.MedianCombine(biases, header_readout=args.header_readout)
     hdu = pyfits.PrimaryHDU( MasterBias )
     if (os.access(calibdir+'MasterBias.fits',os.F_OK)):
         os.remove(calibdir+'MasterBias.fits')
@@ -191,9 +217,16 @@ if (pre_process == 1):
     print("\t\t-> Masterbias: done!")
 
     # median combine list of flats
-    Flat, RO_flat, GA_flat = ferosutils.MedianCombine(flats, zero_bo=True, zero=calibdir+'MasterBias.fits')
-    # save this file for later reference
-    hdu = pyfits.PrimaryHDU( Flat )
+    if args.saturation_aware_flats:
+        Flat, flat_counts, flat_records = flat_field.combine(flats, MasterBias, ferosutils.preprocess_flat)
+        RO_flat, GA_flat = ferosutils.get_RG(pyfits.getheader(flats[0]), args.header_readout)
+        RO_flat /= np.sqrt(len(flats))
+        hdu = flat_field.flat_product(Flat, flat_counts, flat_records)
+        print("Flat pixels without coverage", int((flat_counts == 0).sum()))
+    else:
+        Flat, RO_flat, GA_flat = ferosutils.MedianCombine(flats, zero_bo=True, zero=calibdir+'MasterBias.fits',
+                                                         header_readout=args.header_readout)
+        hdu = pyfits.PrimaryHDU(Flat)
     if (os.access(calibdir+'Flat.fits',os.F_OK)):
         os.remove(calibdir+'Flat.fits')
     hdu.writeto(calibdir+'Flat.fits')
@@ -259,12 +292,21 @@ else:
     h = pyfits.open(calibdir+'MasterBias.fits')
     MasterBias = h[0].data
 
+if args.saturation_aware_flats:
+    if not pre_process:
+        flat_counts = pyfits.getdata(calibdir+'Flat.fits', 'FLAT_N', memmap=False)
+    if flat_counts.shape != Flat.T.shape or not np.any(flat_counts):
+        raise SystemExit("Missing or incompatible flat coverage")
+    flat_bad_ob = flat_field.aperture_mask(flat_counts, c_ob, ext_aperture)
+    flat_bad_co = flat_field.aperture_mask(flat_counts, c_co, ext_aperture)
+
 dark_times = np.around(dark_times).astype('int')
 uni_times = np.unique(dark_times)
 dark_names = []
 for tim in uni_times:
     I = np.where(dark_times == tim)[0]
-    Dark, RO_dark, GA_dark = ferosutils.MedianCombine(darks[I], zero_bo=True, zero=calibdir+'MasterBias.fits')
+    Dark, RO_dark, GA_dark = ferosutils.MedianCombine(darks[I], zero_bo=True, zero=calibdir+'MasterBias.fits',
+                                                     header_readout=args.header_readout)
     dname = dirout+'MasterDark_'+str(tim)+'.fits'
     dark_names.append(dname)
     hdu = pyfits.PrimaryHDU( Dark )
@@ -296,7 +338,7 @@ if ( os.access(P_ob_fits,os.F_OK) == False )             or ( os.access(P_co_fit
     """
     Centers = np.zeros((len(c_all),Flat.shape[1]))
     for i in range(c_all.shape[0]):
-        Centers[i,:]=scipy.polyval(c_all[i,:],np.arange(len(Centers[i,:])))
+        Centers[i,:]=np.polyval(c_all[i,:],np.arange(len(Centers[i,:])))
     bac = GLOBALutils.get_scat(Flat,Centers,span=10,typ='min')
     """
     #plot(Flat[:,2000])
@@ -308,11 +350,11 @@ if ( os.access(P_ob_fits,os.F_OK) == False )             or ( os.access(P_co_fit
     P_ob = GLOBALutils.obtain_P(Flat,c_ob,ext_aperture,RO_flat,\
                                 GA_flat,NSigma_Marsh, S_Marsh, \
                                 N_Marsh, Marsh_alg, min_extract_col,\
-                                max_extract_col, npools)
+                                max_extract_col, npools, scale_profile_columns=args.scale_profile_columns)
     P_co = GLOBALutils.obtain_P(Flat,c_co,ext_aperture,RO_flat,\
                                 GA_flat,NSigma_Marsh, S_Marsh, \
                                 N_Marsh, Marsh_alg, min_extract_col,\
-                                max_extract_col, npools)
+                                max_extract_col, npools, scale_profile_columns=args.scale_profile_columns)
     P = P_ob + P_co
 
     if ( os.access(P_fits,os.F_OK) ):
@@ -364,8 +406,12 @@ else:
     S_flat_co        = pyfits.getdata( S_flat_co_fits )
 
 # Normalize flat field spectra.
-S_flat_ob_n, norms_ob = GLOBALutils.FlatNormalize_single( S_flat_ob, mid=int(.5*S_flat_ob.shape[2]))
-S_flat_co_n, norms_co = GLOBALutils.FlatNormalize_single( S_flat_co, mid=int(.5*S_flat_co.shape[2]))
+if args.saturation_aware_flats:
+    S_flat_ob_n = flat_field.normalise(S_flat_ob, flat_bad_ob)
+    S_flat_co_n = flat_field.normalise(S_flat_co, flat_bad_co)
+else:
+    S_flat_ob_n, norms_ob = GLOBALutils.FlatNormalize_single( S_flat_ob, mid=int(.5*S_flat_ob.shape[2]))
+    S_flat_co_n, norms_co = GLOBALutils.FlatNormalize_single( S_flat_co, mid=int(.5*S_flat_co.shape[2]))
 
 if nord_ob < n_useful:
     n_useful = thar_S_ob.shape[0]
@@ -394,7 +440,7 @@ for fsim in ThAr_Ne_ref:
         dthar = dthar - MasterBias
         dthar = dthar.T
 
-        RO_thar, GA_thar = ferosutils.get_RG(pyfits.getheader(fsim))
+        RO_thar, GA_thar = ferosutils.get_RG(pyfits.getheader(fsim), args.header_readout)
 
         if bad_colummn:
             dthar = ferosutils.b_col(dthar)
@@ -425,6 +471,8 @@ for fsim in ThAr_Ne_ref:
         print("\t\tThAr file", fsim, "all ready extracted, loading...")
 
 sorted_ThAr_Ne_dates = np.argsort( ThAr_Ne_ref_dates )
+lamp_names = [ThAr_Ne_ref[index] for index in sorted_ThAr_Ne_dates]
+lamp_rms = {}
 
 c_p2w,c_p2w_c = [],[]
 print("\n\tWavelength solution of ThAr calibration spectra:")
@@ -485,7 +533,8 @@ for i in range(len(sorted_ThAr_Ne_dates)):
                                          GLOBALutils.Initial_Wav_Calibration(order_dir+'order_'+\
                                          order_s+thar_end, thar_order, order, wei, rmsmax=100*binning, \
                                          minlines=30,FixEnds=False,Dump_Argon=dumpargon,\
-                                         Dump_AllLines=True, Cheby=use_cheby,porder=ncoef_x,del_width=3.0/binning, binning=binning)
+                                         Dump_AllLines=True, Cheby=use_cheby,porder=ncoef_x,del_width=3.0/binning, binning=binning,
+                                         constrained=args.constrained_gaussian_fit)
             #coef2 = np.polyfit(pixel_centers, wavelengths,5)
             #plot(pixel_centers,wavelengths-np.polyval(coef2,pixel_centers),'ro')
             #axhline(0.)
@@ -501,7 +550,7 @@ for i in range(len(sorted_ThAr_Ne_dates)):
                 if (use_cheby):
                     Global_ZP = GLOBALutils.Cheby_eval( coeffs_pix2wav, int(.5*len(thar_order)), len(thar_order) )
                 else:
-                    Global_ZP = scipy.polyval( coeffs_pix2wav, 0.0 )
+                    Global_ZP = np.polyval( coeffs_pix2wav, 0.0 )
 
             All_Pixel_Centers = np.append( All_Pixel_Centers, pixel_centers )
             All_Wavelengths   = np.append( All_Wavelengths, wavelengths )
@@ -533,11 +582,12 @@ for i in range(len(sorted_ThAr_Ne_dates)):
         """
         p0    = np.zeros( npar_wsol )
         p0[0] =  (16+OO0) * Global_ZP
-        p1, G_pix, G_ord, G_wav, II, rms_ms, G_res = \
+        p1, G_pix, G_ord, G_wav, II, object_rms_ms, G_res = \
             GLOBALutils.Fit_Global_Wav_Solution(All_Pixel_Centers, All_Wavelengths, All_Orders,\
                                                 np.ones(All_Intensities.shape), p0, Cheby=use_cheby,\
                                                 maxrms=MRMS, Inv=Inverse_m,minlines=minlines,order0=OO0, \
-                                                ntotal=n_useful,npix=len(thar_order),nx=ncoef_x,nm=ncoef_m)
+                                                ntotal=n_useful,npix=len(thar_order),nx=ncoef_x,nm=ncoef_m,
+                                                direct=args.direct_wavelength_fit)
 
         """
         ejxx = np.arange(4096)
@@ -579,7 +629,8 @@ for i in range(len(sorted_ThAr_Ne_dates)):
                                          GLOBALutils.Initial_Wav_Calibration(order_dir+'order_'+\
                                          order_s+thar_end, thar_order, order, wei, rmsmax=100*binning, \
                                          minlines=30,FixEnds=False,Dump_Argon=dumpargon,\
-                                         Dump_AllLines=True, Cheby=use_cheby,porder=ncoef_x,del_width=3.5/binning,binning=binning)
+                                         Dump_AllLines=True, Cheby=use_cheby,porder=ncoef_x,del_width=3.5/binning,binning=binning,
+                                         constrained=args.constrained_gaussian_fit)
 
             c_p2w_c.append(coeffs_pix2wav)
             All_Pixel_Centers_co = np.append( All_Pixel_Centers_co, pixel_centers )
@@ -595,7 +646,8 @@ for i in range(len(sorted_ThAr_Ne_dates)):
             GLOBALutils.Fit_Global_Wav_Solution(All_Pixel_Centers_co, All_Wavelengths_co, All_Orders_co,\
                                                 np.ones(All_Intensities_co.shape), p1, Cheby=use_cheby,\
                                                 maxrms=MRMS, Inv=Inverse_m,minlines=minlines,order0=OO0, \
-                                                ntotal=n_useful,npix=len(thar_order),nx=ncoef_x,nm=ncoef_m)
+                                                ntotal=n_useful,npix=len(thar_order),nx=ncoef_x,nm=ncoef_m,
+                                                direct=args.direct_wavelength_fit)
 
         #for io in range(int(G_ord_co.min()),int(G_ord_co.max()+1),1):
         #       I = np.where(G_ord_co == io)[0]
@@ -635,7 +687,7 @@ for i in range(len(sorted_ThAr_Ne_dates)):
         # end COMPARISON orders.
 
         pdict = {'c_p2w':c_p2w,'p1':p1,'mjd':mjd, 'G_pix':G_pix, 'G_ord':G_ord,\
-                 'G_wav':G_wav, 'II':II, 'rms_ms':rms_ms,'G_res':G_res,\
+                 'G_wav':G_wav, 'II':II, 'rms_ms':object_rms_ms,'G_res':G_res,\
                  'All_Centroids':All_Centroids, 'All_Wavelengths':All_Wavelengths,\
                  'All_Orders':All_Orders, 'All_Pixel_Centers':All_Pixel_Centers,\
                  'All_Sigmas':All_Sigmas, 'c_p2w_c':c_p2w_c,'p1_co':p1_co,\
@@ -644,24 +696,32 @@ for i in range(len(sorted_ThAr_Ne_dates)):
                  'All_Centroids_co':All_Centroids_co,'All_Wavelengths_co':All_Wavelengths_co,\
                  'All_Orders_co':All_Orders_co, 'All_Pixel_Centers_co':All_Pixel_Centers_co}
 
+        if args.direct_wavelength_fit:
+            pdict['wavelength_solver'] = DIRECT_SOLVER
+        if args.constrained_gaussian_fit:
+            pdict['line_fit'] = CONSTRAINED_FIT
         pickle.dump( pdict, open( wavsol_pkl, 'wb' ) )
 
     else:
         print("\t\tUsing previously computed wavelength solution in file",wavsol_pkl)
         pdict = pickle.load(open(wavsol_pkl,'rb'))
+        check_wavelength_solver(pdict, args.direct_wavelength_fit, wavsol_pkl, args.constrained_gaussian_fit)
+
+    lamp_rms[ThAr_Ne_ref[index]] = fibre_rms(pdict)
 
 #print gfd
 ThAr_all       = np.hstack(( np.array(ThArNe_ref), np.array(ThAr_Ne_ref) ))
 ThAr_all_dates = np.hstack(( np.array(ThAr_ref_dates), np.array(ThAr_Ne_ref_dates) ))
 p_shifts = []
 p_mjds   = []
-refidx = 0
 fname = calibdir +'thar_shifts.pdf'
 dct_shfts = {}
 
 force_shift = False
 if os.access(calibdir+'shifts.pkl',os.F_OK):
     dct_shfts = pickle.load(open(calibdir+'shifts.pkl','rb'))
+    check_wavelength_solver(dct_shfts, args.direct_wavelength_fit, calibdir+'shifts.pkl',
+                            args.constrained_gaussian_fit)
     for fl in ThAr_Ne_ref:
         if not fl in dct_shfts['names']:
             force_shift = True
@@ -676,8 +736,6 @@ if force_shift and len(sorted_ThAr_Ne_dates)>6:
         raise SystemExit('external calibration directory is missing compatible shifts.pkl: '+calibdir)
     f, axarr = plt.subplots(len(sorted_ThAr_Ne_dates), sharex=True,figsize=(5, 30))
     Thar_shifts_out = calibdir + 'ThAr_Ne_shifts.dat'
-    difs = 0
-    mindif = 9999999999
     j = 0
     dct_shft = {}
     vec_dif = []
@@ -716,35 +774,40 @@ if force_shift and len(sorted_ThAr_Ne_dates)>6:
         axarr[j].plot(p_shifts-p_shifts_ob)
         axarr[j].axhline(0)
         axarr[j].set_title(fref.split('/')[-1]+'offset: '+str(np.around(dif,5)))
-        if dif < mindif:
-            mindif = dif
-            difs = j
         print(j, dif)
         j+=1
     dct_shfts['vals']=np.array(vec_dif)
     dct_shfts['names']=np.array(vec_nam)
 
-    refidx = difs
     p_shifts = list(p_shifts)
     savefig(fname,format='pdf')
 
+    if args.direct_wavelength_fit:
+        dct_shfts['wavelength_solver'] = DIRECT_SOLVER
+    if args.constrained_gaussian_fit:
+        dct_shfts['line_fit'] = CONSTRAINED_FIT
     pickle.dump(dct_shfts, open(calibdir+'shifts.pkl','wb'))
 
-elif len(sorted_ThAr_Ne_dates)>6:
-    dct_shfts = pickle.load(open(calibdir+'shifts.pkl','rb'))
-    I = np.argmin(dct_shfts['vals'])
-    goodname = dct_shfts['names'][I]
-    j = 0
-    while j < len(sorted_ThAr_Ne_dates):
-        if ThAr_Ne_ref[sorted_ThAr_Ne_dates[j]] == goodname:
-            refidx = j
-        j+=1
-else:
-    refidx = 0
-print('This:',ThAr_Ne_ref[sorted_ThAr_Ne_dates[refidx]])
+try:
+    refidx = select_reference(lamp_names, lamp_rms, dct_shfts, MRMS,
+                              check=args.check_lamp_quality, requested=args.reference_lamp)
+except ValueError as exc:
+    raise SystemExit(f"Reference selection failed. {exc}") from exc
+reference = lamp_names[refidx]
+print('This:', reference)
+print('Reference RMS in m/s (object, comparison):', *lamp_rms[reference])
+if args.check_lamp_reliability:
+    from lamp_reliability import check_night
+    check_night(lamp_names, reference, calibdir, dirout, lim_iz, MRMS,
+                geometry=(binning, o0, OO0, n_useful, Flat.shape[1], ncoef_x, ncoef_m,
+                          use_cheby, Inverse_m))
 clf()
 #"""
 ### start of science frame reductions ###
+# Preserve existing products if the requested reference cannot be selected.
+if os.access(dirout+'proc',os.F_OK) and force_spectral_file_build:
+    os.system('rm -r '+dirout+'proc')
+os.system('mkdir '+dirout+'proc')
 new_list         = []
 new_list_obnames = []
 new_sky         = []
@@ -784,26 +847,6 @@ if n_useful>nord_ob:
     n_useful=nord_ob
 
 comp_list = new_list + new_sky
-moon_alts,moon_ills = {},{}
-
-# Does any image have a special requirement for dealing with the moonlight?
-if os.access(dirin + 'moon_corr.txt', os.F_OK):
-    fmoon = open(dirin + 'moon_corr.txt','r')
-    moon_lns = fmoon.readlines()
-    spec_moon = []
-    use_moon = []
-    for line in moon_lns:
-        spec_moon.append(line.split()[0])
-        if line.split()[1] == '0':
-            use_moon.append(False)
-        else:
-            use_moon.append(True)
-else:
-    spec_moon = []
-    use_moon = []
-
-spec_moon = np.array(spec_moon)
-use_moon  = np.array(use_moon)
 
 for fsim in comp_list:
 
@@ -812,7 +855,7 @@ for fsim in comp_list:
     print("\t--> Working on image: ", fsim)
 
     mjd,mjd0      = ferosutils.mjd_fromheader(h)
-    ronoise, gain = ferosutils.get_RG(pyfits.getheader(fsim))
+    ronoise, gain = ferosutils.get_RG(h[0].header, args.header_readout)
 
     # Object name
     obname    = h[0].header['OBJECT']
@@ -852,7 +895,11 @@ for fsim in comp_list:
     dec         = h[0].header['DEC']
 
     ra2,dec2 = GLOBALutils.getcoords(obname,mjd,filen=reffile)
-    if ra2 !=0 and dec2 != 0:
+    if args.barycentric_midpoint:
+        reference = (ra2, dec2) if (ra2, dec2) != (0., 0.) else None
+        ra, dec, coord_source = science_coordinates(h[0].header, reference)
+        print('Barycentric coordinates', coord_source, ra, dec)
+    elif ra2 !=0 and dec2 != 0:
         ra = ra2
         dec = dec2
     else:
@@ -903,10 +950,14 @@ for fsim in comp_list:
 
 
     else:
-        from black_holes import heliocentric_correction, calculate_barycenter_correction_kms
-        mbjd = heliocentric_correction(mjd_utc = mjd, ra = float(ra), dec = float(dec), site = 'lasilla') - mjd0
-        bcvel_baryc = calculate_barycenter_correction_kms(float(ra), float(dec), mbjd + mjd0,site='lasilla')
-        bjd_out= mbjd + mjd0 #added this line to circumvent NameError when post-processing
+        if args.barycentric_midpoint:
+            midpoint = midpoints[fsim]
+            bcvel_baryc, arrival = midpoint_correction(midpoint, float(ra), float(dec))
+            mbjd = arrival.tdb.mjd
+        else:
+            from black_holes import heliocentric_correction, calculate_barycenter_correction_kms
+            mbjd = heliocentric_correction(mjd_utc = mjd, ra = float(ra), dec = float(dec), site = 'lasilla') - mjd0
+            bcvel_baryc = calculate_barycenter_correction_kms(float(ra), float(dec), mbjd + mjd0,site='lasilla')
         refvel = -1
         moon_state = 'nan'
         lunation = -1
@@ -956,6 +1007,8 @@ for fsim in comp_list:
         hdu = GLOBALutils.update_header(hdu,'OBJECT', obname)
         hdu = GLOBALutils.update_header(hdu,'HIERARCH MJD', mjd)
         hdu = GLOBALutils.update_header(hdu,'HIERARCH MBJD', mbjd)
+        if args.barycentric_midpoint:
+            record_midpoint(hdu.header, midpoint, arrival, coord_source)
         hdu = GLOBALutils.update_header(hdu,'HIERARCH SHUTTER START DATE', h[0].header['DATE-OBS'][:10] )
         hdu = GLOBALutils.update_header(hdu,'HIERARCH SHUTTER START UT',  h[0].header['DATE-OBS'][11:])
         hdu = GLOBALutils.update_header(hdu,'HIERARCH TEXP (S)',h[0].header['EXPTIME'])
@@ -1000,6 +1053,8 @@ for fsim in comp_list:
         hdu  = pyfits.PrimaryHDU( spec )
         hdu = GLOBALutils.update_header(hdu,'HIERARCH MJD', mjd)
         hdu = GLOBALutils.update_header(hdu,'HIERARCH MBJD', mbjd)
+        if args.barycentric_midpoint:
+            record_midpoint(hdu.header, midpoint, arrival, coord_source)
         hdu = GLOBALutils.update_header(hdu,'HIERARCH SHUTTER START DATE', h[0].header['DATE-OBS'][:10] )
         hdu = GLOBALutils.update_header(hdu,'HIERARCH SHUTTER START UT',  h[0].header['DATE-OBS'][11:])
         hdu = GLOBALutils.update_header(hdu,'HIERARCH TEXP (s)',h[0].header['EXPTIME'])
@@ -1068,7 +1123,8 @@ for fsim in comp_list:
                                          GLOBALutils.Initial_Wav_Calibration(order_dir+'order_'+\
                                          order_s+thar_end, thar_order, order, wei, rmsmax=rmsmax*binning, \
                                          minlines=30,FixEnds=False,Dump_Argon=dumpargon,\
-                                         Dump_AllLines=True, Cheby=use_cheby,porder=5,del_width=3.5/binning,binning=binning)
+                                         Dump_AllLines=True, Cheby=use_cheby,porder=5,del_width=3.5/binning,binning=binning,
+                                         constrained=args.constrained_gaussian_fit)
                 All_Pixel_Centers_co = np.append( All_Pixel_Centers_co, pixel_centers )
                 All_Wavelengths_co   = np.append( All_Wavelengths_co, wavelengths )
                 All_Orders_co        = np.append( All_Orders_co, np.zeros( len(pixel_centers) ) + order )
@@ -1081,7 +1137,8 @@ for fsim in comp_list:
                             GLOBALutils.Fit_Global_Wav_Solution(All_Pixel_Centers_co, All_Wavelengths_co, All_Orders_co,\
                                                 np.ones(All_Intensities_co.shape), wsol_dict['p1_co'], Cheby=use_cheby,\
                                                 maxrms=MRMS, Inv=Inverse_m,minlines=minlines,order0=OO0, \
-                                                ntotal=n_useful,npix=len(thar_order),nx=ncoef_x,nm=ncoef_m)
+                                                ntotal=n_useful,npix=len(thar_order),nx=ncoef_x,nm=ncoef_m,
+                                                direct=args.direct_wavelength_fit)
 
             p_shift, pix_centers, orders, wavelengths, I, rms_ms, residuals  = \
                             GLOBALutils.Global_Wav_Solution_vel_shift(All_Pixel_Centers_co,\
@@ -1146,7 +1203,7 @@ for fsim in comp_list:
 
             if comp_type == 'WAVE':
                 L  = np.where( fn == 0 )[0]
-                spec[3,oss,:] = spec[1,oss,:] / S_flat_ob_n[order,1,:]
+                np.divide(spec[1,oss], fn, out=spec[3,oss], where=fn != 0)
                 spec[4,oss,:] = sci_S_ob[order,2,:] * ( S_flat_ob_n[order,1,:] ** 2 )
                 spec[3,oss,L] = 0.
                 spec[4,oss,L] = 0.
@@ -1154,11 +1211,22 @@ for fsim in comp_list:
                 L1  = np.where( fn == 0 )[0]
                 L2  = np.where( fn2 == 0 )[0]
                 L = np.unique(np.hstack([L1,L2]))
-                spec[3,oss,:] = spec[1,oss,:] / S_flat_ob_n[order,1,:] - sci_S_co[order,1] /  S_flat_co_n[order,1,:]
+                usable = (fn != 0) & (fn2 != 0)
+                spec[3,oss,usable] = (spec[1,oss,usable] / fn[usable] -
+                                      sci_S_co[order,1,usable] / fn2[usable])
                 spec[4,oss,:] = sci_S_ob[order,2,:] * ( S_flat_ob_n[order,1,:] ** 2 )   #OJO cambiar esto
                 spec[3,oss,L] = 0.
                 spec[4,oss,L] = 0.
             order+=1
+
+        flat_bad = None
+        if args.saturation_aware_flats:
+            flat_bad = flat_bad_ob[o0:o0+n_useful].copy()
+            if comp_type != 'WAVE':
+                flat_bad |= flat_bad_co[o0:o0+n_useful]
+            # Preserve the measured counts, exclude unsupported blaze values
+            # before fitting the continuum and assigning merge weights.
+            spec[3:5, flat_bad] = 0.
 
         ron  = ronoise
         gain = gain
@@ -1166,7 +1234,13 @@ for fsim in comp_list:
 
         while order < min(n_useful+o0, S_flat_ob_n.shape[0]): #same here
             oss = order-o0
-            L  = np.where( spec[1,oss] != 0 )
+            usable = spec[1,oss] != 0
+            if flat_bad is not None:
+                usable &= ~flat_bad[oss]
+                if not usable.any():
+                    order += 1
+                    continue
+            L = np.where(usable)
             ccoef = GLOBALutils.get_cont_single(spec[0,oss],spec[3,oss],spec[4,oss],ll=1.5,lu=5,nc=nconts[oss])
             spec[5,oss,:][L] = spec[3,oss,L] / np.polyval(ccoef,spec[0,oss][L])
             #plot(spec[0,oss,:],spec[3,oss,:])
@@ -1198,10 +1272,22 @@ for fsim in comp_list:
             os.remove(dirout + fout)
 
         # Merge the orders
-        wl_grid, flux_grid, weight_grid, merged_spec = GLOBALutils.join_orders(spec)
+        wl_grid, flux_grid, weight_grid, merged_spec = GLOBALutils.join_orders(spec, flat_bad=flat_bad)
 
         # Create a new PrimaryHDU with the original header
         hdu_primary = pyfits.PrimaryHDU(header=hdu.header)
+        if args.header_readout:
+            hdu_primary.header['DETCONAD'] = (gain, 'Header conversion [electrons/ADU]')
+            hdu_primary.header['DETRON'] = (ronoise, 'Header read noise [electrons]')
+            hdu_primary.header['DETCLOCK'] = setup['ESO DET READ CLOCK']
+        if iers_hash:
+            hdu_primary.header['IERSSHA'] = iers_hash
+        if args.direct_wavelength_fit:
+            hdu_primary.header['HIERARCH WAVSOL SOLVER'] = DIRECT_SOLVER
+        if args.constrained_gaussian_fit:
+            hdu_primary.header['HIERARCH WAVSOL LINE FIT'] = CONSTRAINED_FIT
+        if args.scale_profile_columns:
+            hdu_primary.header['HIERARCH MARSH PROFILE'] = SCALED
 
         # Create ImageHDU objects for each of the arrays
         hdu_wavelength = pyfits.ImageHDU(spec[0,:,:], name='Wavelength')
@@ -1224,9 +1310,15 @@ for fsim in comp_list:
 
         # Create a HDUList and write to a FITS file
         hdul = pyfits.HDUList([hdu_primary, hdu_wavelength, hdu_extracted_flux, hdu_error_extracted_flux, hdu_flux_blaze_corrected, hdu_error_blaze_corrected, hdu_flux_normalized, hdu_error_normalized, hdu_continuum, hdu_snr, hdu_flux_derivative, hdu_error_flux_derivative, hdu_wl_grid, hdu_flux_grid, hdu_weight_grid, hdu_merged_spec])
+        if flat_bad is not None:
+            hdu_primary.header['FLATMODE'] = detector.FLAT_MODE
+            hdu_primary.header['FLATMAX'] = flat_field.RAW_LIMIT
+            hdul.append(pyfits.ImageHDU(flat_bad.astype(np.uint8), name="FLAT_BAD"))
         hdul.writeto(dirout + fout)
 
-p_mjds,p_shifts = np.array(p_mjds),np.array(p_shifts)
+# The drift solver returns a one-element array for each exposure. FITPACK
+# needs a one-dimensional sequence of those shifts.
+p_mjds,p_shifts = np.asarray(p_mjds),np.asarray(p_shifts).ravel()
 I = np.argsort(p_mjds)
 p_mjds,p_shifts = p_mjds[I],p_shifts[I]
 
@@ -1254,298 +1346,18 @@ for fsim in new_sky:
     hdu.flush()
     hdu.close()
 
-print("\n\t Starting with the post-processing:")
-#JustExtract = True
-if (not JustExtract):
+print("\n\tRecording extracted spectra:")
+with open(dirout + 'proc/results.txt', 'w') as results:
     for fsim in comp_list:
-        know_moon = False
-        #if fsim.split('/')[-1] in spec_moon:
-        #    I = np.where(fsim.split('/')[-1] == spec_moon)[0]
-        #    know_moon = True
-        #    here_moon = use_moon[I]
-        h        = pyfits.open(fsim)
-        obname   = h[0].header['OBJECT']
-        mjd,mjd0 = ferosutils.mjd_fromheader(h)
-        #gobs.date = h[0].header['DATE-OBS'][:10] + ' ' + h[0].header['DATE-OBS'][11:]
-        #mephem    = ephem.Moon()
-        #mephem.compute(gobs)
+        with pyfits.open(fsim) as raw:
+            header = raw[0].header
+            obname = header['OBJECT']
+            _, mjd0 = ferosutils.mjd_fromheader(raw)
+            date_obs = header['DATE-OBS']
 
-        fout = 'proc/' + obname + '_' + h[0].header['DATE-OBS'][:4] + h[0].header['DATE-OBS'][5:7] +\
-        h[0].header['DATE-OBS'][8:10] + '_' +'UT' + h[0].header['DATE-OBS'][11:] + '_sp.fits'
+        filename = f"{obname}_{date_obs[:10].replace('-', '')}_UT{date_obs[11:]}_sp.fits"
+        with pyfits.open(dirout + 'proc/' + filename, mode='update') as spectrum:
+            results.write(ferosutils.summarise_extracted_spectrum(spectrum, obname, mjd0, binning))
+            GLOBALutils.write_log(spectrum[0].header, log_dir=dirout)
 
-        print("\n\t--> Working on spectrum: ", fout)
-
-        hdu    = pyfits.open(dirout + fout,mode='update')
-        # spec   = hdu[0].data
-        spec_list = []
-        for ext in hdu[1:12]:
-            spec_list.append(ext.data)
-        spec = np.array(spec_list)
-        # print('spec.shape =', spec.shape)
-        refvel = hdu[0].header['MOON_VEL']
-        mbjd   = hdu[0].header['MBJD']
-        bjd_out = mbjd + mjd0
-        lbary_ltopo = hdu[0].header['(LAMBDA_BARY / LAMBDA_TOPO)']
-        lunation    = hdu[0].header['LUNATION']
-        moonsep     = hdu[0].header['MOONSEP']
-        moon_state  = hdu[0].header['MOONST']
-
-        SNR_5130 = np.median(spec[8,10,1900//binning:2101//binning] )
-        if SNR_5130 < 1.:
-            SNR_5130 = 1.
-
-        if DoClass:
-            # spectral analysis
-            print("\t\tSpectral Analysis...")
-            query_success = False
-            # First, query SIMBAD with the object name
-            query_success,sp_type_query = GLOBALutils.simbad_query_obname(obname)
-            # Now, query SIMBAD by coordinates if above not successful
-            if (not query_success):
-                query_success,sp_type_query = GLOBALutils.simbad_query_coords('12:00:00','00:00:00')
-            print("\t\t\tSpectral type returned by SIMBAD query:",sp_type_query)
-
-            hdu[0] = GLOBALutils.update_header(hdu[0],'HIERARCH SIMBAD SPTYP', sp_type_query)
-            pars_file = dirout + fsim.split('/')[-1][:-4]+'_stellar_pars.txt'
-            if os.access(pars_file,os.F_OK) == False or force_stellar_pars:
-                print("\t\t\tEstimating atmospheric parameters:")
-                Rx = np.around(1./np.sqrt(1./40000.**2 - 1./50000**2))
-                spec2 = spec.copy()
-                for i in range(spec.shape[1]):
-                    IJ = np.where(spec[5,i]!=0.)[0]
-                    spec2[5,i,IJ] = GLOBALutils.convolve(spec[0,i,IJ],spec[5,i,IJ],Rx)
-                T_eff, logg, Z, vsini, vel0, ccf = correlation.CCF(spec2,model_path=models_path,npools=npools)
-                line = "%6d %4.1f %4.1f %8.1f %8.1f\n" % (T_eff,logg, Z, vsini, vel0)
-                f = open(pars_file,'w')
-                f.write(line)
-                f.close()
-            else:
-                print("\t\t\tAtmospheric parameters loaded from file:")
-                T_eff, logg, Z, vsini, vel0 = np.loadtxt(pars_file,unpack=True)
-
-            print("\t\t\t\tT_eff=",T_eff,"log(g)=",logg,"Z=",Z,"vsin(i)=",vsini,"vel0",vel0)
-
-        else:
-            T_eff, logg, Z, vsini, vel0 = -999,-999,-999,-999,-999
-        T_eff_epoch = T_eff
-        logg_epoch  = logg
-        Z_epoch     = Z
-        vsini_epoch = vsini
-        vel0_epoch  = vel0
-        hdu[0] = GLOBALutils.update_header(hdu[0],'HIERARCH TEFF', float(T_eff))
-        hdu[0] = GLOBALutils.update_header(hdu[0],'HIERARCH LOGG', float(logg))
-        hdu[0] = GLOBALutils.update_header(hdu[0],'HIERARCH Z', Z)
-        hdu[0] = GLOBALutils.update_header(hdu[0],'HIERARCH VSINI', vsini)
-        hdu[0] = GLOBALutils.update_header(hdu[0],'HIERARCH VEL0', vel0)
-
-        print("\t\tRadial Velocity analysis:")
-        # assign mask
-        sp_type, mask = GLOBALutils.get_mask_reffile(obname,reffile=reffile,base=base+'data/xc_masks/')
-        print("\t\t\tWill use",sp_type,"mask for CCF.")
-        velw  = 300
-        velsh = 3.
-        # Read in mask
-        ml, mh, weight = np.loadtxt(mask,unpack=True)
-        ml_v = GLOBALutils.ToVacuum( ml )
-        mh_v = GLOBALutils.ToVacuum( mh )
-        # make mask larger accounting for factor ~2.5 lower res in FEROS w/r to HARPS
-        av_m = 0.5*( ml_v + mh_v )
-        ml_v -= 1.5*(av_m - ml_v)
-        mh_v += 1.5*(mh_v - av_m)
-        mask_hw_kms = (GLOBALutils.Constants.c/1e3) * 0.5*(mh_v - ml_v) / av_m
-        disp = GLOBALutils.get_disp(obname, reffile=reffile)
-        # print('disp =',disp, 'vsini =', vsini)
-        if disp == 0:
-            known_sigma = False
-            if vsini != -999 and vsini != 0.:
-                disp = vsini
-            else:
-                disp = 3.
-        else:
-            known_sigma = True
-        # print('disp =',disp)
-        mask_hw_wide = av_m * disp / (GLOBALutils.Constants.c/1.0e3)
-        ml_v = av_m - mask_hw_wide
-        mh_v = av_m + mask_hw_wide
-
-        print('\t\t\tComputing the CCF...')
-        boot_ind = np.arange(spec.shape[1])
-        #boot_ind = np.arange(5,18,1)
-        try:
-            if True:
-                cond = True
-                while (cond):
-                    # first rough correlation to find the minimum
-                    vels, xc_full, sn, nlines_ccf, W_ccf = \
-                            GLOBALutils.XCor(spec, ml_v, mh_v, weight, 0, lbary_ltopo, vel_width=velw,vel_step=velsh,\
-                                                spec_order=9,iv_order=10,sn_order=8,max_vel_rough=velw)
-
-                    xc_av = GLOBALutils.Average_CCF(xc_full, sn, sn_min=3., Simple=True, W=W_ccf,boot_ind=boot_ind)
-                    outt = np.vstack((vels,xc_av))
-                    yy     = scipy.signal.medfilt(xc_av,11)
-                    pred = lowess(yy, vels,frac=0.4,it=10,return_sorted=False)
-                    tck1 = scipy.interpolate.splrep(vels,pred,k=1)
-                    xc_av_orig = xc_av.copy()
-                    xc_av /= pred
-                    vel0_xc = vels[ np.argmin( xc_av ) ]
-                    rvels, rxc_av, rpred, rxc_av_orig, rvel0_xc = vels.copy(), xc_av.copy(), pred.copy(), xc_av_orig.copy(), vel0_xc
-                    xc_av_rough = xc_av
-                    vels_rough  = vels
-
-                    vel_width = np.maximum( 20.0, 6*disp )
-                    # print('0) vel_width before calling the 2nd XCor =', vel_width)
-                    vels, xc_full, sn, nlines_ccf, W_ccf =\
-                            GLOBALutils.XCor(spec, ml_v, mh_v, weight, vel0_xc, lbary_ltopo, vel_width=vel_width,vel_step=0.2,\
-                                                spec_order=9,iv_order=10,sn_order=8,max_vel_rough=velw)
-
-                    xc_av = GLOBALutils.Average_CCF(xc_full, sn, sn_min=3., Simple=True, W=W_ccf,boot_ind=boot_ind)
-                    pred = scipy.interpolate.splev(vels,tck1)
-                    xc_av /= pred
-
-                    if sp_type == 'M5':
-                        moon_sig = 2.5
-                    elif sp_type == 'K5':
-                        moon_sig = 3.3
-                    else:
-                        moon_sig = 4.5
-                        moon_sig = 0.6*np.sqrt(1.**2+disp**2)
-
-                    p1,XCmodel,p1gau,XCmodelgau,Ls2 = GLOBALutils.XC_Final_Fit( vels, xc_av , sigma_res = 4, horder=8, moonv = refvel, moons = moon_sig, moon = False)
-                    moonmatters = False
-                    if (know_moon and here_moon):
-                        moonmatters = True
-                        ismoon = True
-                        confused = False
-                        p1_m,XCmodel_m,p1gau_m,XCmodelgau_m,Ls2_m = GLOBALutils.XC_Final_Fit( vels, xc_av , sigma_res = 4, horder=8, moonv = refvel, moons = moon_sig, moon = True)
-                        moon_flag = 1
-                    else:
-                        confused = False
-                        ismoon = False
-                        p1_m,XCmodel_m,p1gau_m,XCmodelgau_m,Ls2_m = p1,XCmodel,p1gau,XCmodelgau,Ls2
-                        moon_flag = 0
-
-                    bspan = GLOBALutils.calc_bss(vels,xc_av)
-                    SP = bspan[0]
-                    SP2 = GLOBALutils.calc_bss2(vels,xc_av,p1gau)
-                    # print('3) disp before p1gau =', disp)
-                    # print('p1gau =', p1gau)
-                    if (not known_sigma):
-                        disp = np.floor(p1gau[2])
-                        if (disp < 3.0):
-                            disp = 3.0
-                        mask_hw_wide = av_m * disp / (GLOBALutils.Constants.c/1.0e3)
-                        ml_v = av_m - mask_hw_wide
-                        mh_v = av_m + mask_hw_wide
-                        known_sigma = True
-                    else:
-                        cond = False
-                    # print('4) disp value before finishing the while loop =', disp, 'vel_width =', vel_width)
-                BSerr = -999.00
-
-                xc_dict = {'vels':vels,'xc_av':xc_av,'XCmodelgau':XCmodelgau,'Ls2':Ls2,'refvel':refvel,\
-                        'rvels':rvels,'rxc_av':rxc_av,'rpred':rpred,'rxc_av_orig':rxc_av_orig,\
-                        'rvel0_xc':rvel0_xc,'xc_full':xc_full, 'p1':p1, 'sn':sn, 'p1gau':p1gau,\
-                        'p1_m':p1_m,'XCmodel_m':XCmodel_m,'p1gau_m':p1gau_m,'Ls2_m':Ls2_m,\
-                        'XCmodelgau_m':XCmodelgau_m,'W_ccf':W_ccf}
-
-                moon_dict = {'moonmatters':moonmatters,'moon_state':moon_state,'moonsep':moonsep,\
-                            'lunation':lunation,'mephem':-1,'texp':h[0].header['EXPTIME']}
-
-                pkl_xc = dirout + fsim.split('/')[-1][:-4]+obname+'_XC_'+sp_type+'.pkl'
-                pickle.dump( xc_dict, open( pkl_xc, 'wb' ) )
-
-                ccf_pdf = dirout + 'proc/' + fsim.split('/')[-1][:-4] + obname + '_XCs_' + sp_type + '.pdf'
-
-
-                if not avoid_plot:
-                    GLOBALutils.plot_CCF(xc_dict,moon_dict,path=ccf_pdf)
-
-                airmass  = h[0].header['ESO TEL AIRM START']
-
-            seeing   = h[0].header['ESO TEL AMBI FWHM START']
-            #moonsep  = h[0].header['ESO TEL MOON DIST']
-            TEXP = h[0].header['EXPTIME']
-
-            if sp_type=='G2':
-                if T_eff < 6000:
-                    A = 0.11081
-                    B = 0.0016
-                    D = 0.32815
-                    C = 0.00453
-                else:
-                    A = 0.11081
-                    B = 0.0016
-                    D = 0.32815
-                    C = 0.00453
-            elif  sp_type == 'K5':
-                A = 0.08900
-                B = 0.00311
-                D = 0.27404
-                C = 0.00433
-            else:
-                A = 0.08900
-                B = 0.00311
-                D = 0.27404
-                C = 0.00433
-
-            RVerr =  B + ( 1.6 + 0.2 * p1gau[2] ) * A / np.round(SNR_5130)
-            BSerr = D / float(np.round(SNR_5130)) + C
-
-            RVerr =  B + (1.6+0.2*p1gau[2])*A/np.round(SNR_5130)
-            depth_fact = 1. + p1gau[0]/(p1gau[2]*np.sqrt(2*np.pi))
-            if depth_fact < 0.6:
-                depth_fact = 0.6
-
-            if depth_fact >= 1.:
-                RVerr2 = -999.000
-            else:
-                depth_fact = (1 - 0.6) / (1 - depth_fact)
-                RVerr2 = RVerr * depth_fact
-
-            if (RVerr2 <= 0.007):
-                RVerr2 = 0.007
-
-            RV     = np.around(p1gau_m[1],4)
-            BS     = np.around(SP,4)
-            BS2     = np.around(SP2,4)
-            RVerr2 = np.around(RVerr2,4)
-            BSerr  = np.around(BSerr,4)
-
-            print('\t\t\tRV = '+str(RV)+' +- '+str(RVerr2))
-            print('\t\t\tBS = '+str(BS)+' +- '+str(BSerr))
-            print('\t\t\tBS2 = '+str(BS2)+' +- '+str(BSerr))
-            T_eff_err = 100
-            logg_err = 0.5
-            Z_err = 0.5
-            vsini_err = 2
-            XC_min = np.abs(np.around(np.min(XCmodel),2))
-
-            SNR_5130 = np.around(SNR_5130)
-            SNR_5130_R = np.around(SNR_5130*np.sqrt(2.3))
-            # write to output
-            disp_epoch = np.around(p1gau_m[2],1)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'RV', RV)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'RV_E', RVerr2)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'BS', BS)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'BS_E', BSerr)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'DISP', disp_epoch)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'SNR', SNR_5130)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'SNR_R', SNR_5130_R)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'INST', 'FEROS')
-            hdu[0] = GLOBALutils.update_header(hdu[0],'RESOL', '50000')
-            hdu[0] = GLOBALutils.update_header(hdu[0],'PIPELINE', 'CERES')
-            hdu[0] = GLOBALutils.update_header(hdu[0],'XC_MIN', XC_min)
-            hdu[0] = GLOBALutils.update_header(hdu[0],'BJD_OUT', bjd_out)
-
-            line_out = "%-15s %18.8f %9.4f %7.4f %9.3f %5.3f   feros   ceres   50000 %6d %5.2f %5.2f %5.1f %4.2f %5.2f %6.1f %4d %s\n"%\
-                        (obname, bjd_out, RV, RVerr2, BS2, BSerr, T_eff_epoch, logg_epoch, Z_epoch, vsini_epoch, XC_min, disp_epoch,\
-                        TEXP, SNR_5130_R, ccf_pdf)
-            f_res.write(line_out)
-            GLOBALutils.write_log(hdu[0].header, log_dir=dirout)
-            hdu.close()
-        except MemoryError:
-            print("MemoryError encountered. Skipping post-processing for spectrum: ", fsim)
-            GLOBALutils.write_log(hdu[0].header, notes='Post-processing aborted due to MemoryError', log_dir=dirout)
-            hdu.close()
 GLOBALutils.save_log_to_csv(log_dir=dirout)
-f_res.close()

@@ -15,9 +15,9 @@ April 13th, 2012 ---> Added special functions SObtainP and SObtainSpectrum. Thes
 ----------------------------------------------------------------------------------------------------
                                ~ HOW TO INSTALL THE MODULE ~
 ----------------------------------------------------------------------------------------------------
- 1.- On console, do "python setup.py install" for a system install.  Append "--user" for local install.
-
- 2.- That's it! Information on how to use it is given on the Test.py file attached to the package.
+ The FEROS repository's main README covers the pipeline build. See
+ docs/validation.md for the Python 3.14 and NumPy 2 checks. Building Marsh
+ requires a C compiler and the GSL development libraries.
 
 ----------------------------------------------------------------------------------------------------
                            ~ Frequented Asked Questions (FAQ) ~

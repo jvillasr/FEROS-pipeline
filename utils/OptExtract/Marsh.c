@@ -1,8 +1,9 @@
 #include <Python.h>
+#define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #include <numpy/arrayobject.h>
 #include <gsl/gsl_linalg.h>
 #include <sys/time.h>
-#define ARRAYD(p) ((double *) (((PyArrayObject *)p)->data)) 
+#define ARRAYD(p) ((double *)PyArray_DATA((PyArrayObject *)(p)))
 
 /* 
  *                                [INITIALIZATION]
@@ -23,7 +24,7 @@ void SimplePixelResampling(double** A,double* pmin,double* pmax,int len_cols);
 void LinearSolver(double** A,double* b,double* x,int length);        /* Linear-algebra system solver (returns the solution
                                                                         in the x vector)                                      */
 double** getQ(double *v,double C,double S,int len_v,int K,int len_cols,int range,double* pmin,double* pmax,int mode);                                                 /* Function that gets the Q values (returns a matrix)    */
-void getJ(double** J,int N,int len_cols);                            /* Function that calculates the powers of j, the columns */
+void getJ(double** J,int N,int len_cols,int scaled);                            /* Function that calculates the powers of j, the columns */
 void getC(double** A,double** Q,double** VarE,double** C_qp,double** J,double* pmin,double* pmax,int K,int N,int len_cols); /* Function that gets the C values (For the L.S.)    */
 void getX(double** A,double** Q,double** E,double** VarE,double* X,double** J,double* pmin,double* pmax,int K,int N,int len_cols); /* Function that gets the X values            */
 void getP(double* B,double** Q,double** P,double** J,double* pmin,double* pmax,int K,int N,int len_rows,int len_cols,int mode);               /*     Computes the light fraction matrix (matrix)       */
@@ -38,7 +39,7 @@ double Trace(int x,double *v,int len_v,int range);                              
 void getMinMax(double* pmin,double* pmax,double *v,double C, double S,int K,int len_v,int len_cols,int range);
 void getSimpleMinMax(double* pmin,double* pmax,double *v,int len_v,int len_cols,int range,double Length);
 
-double** MarshIteration(double** M,double** VarImage,double* pmin,double* pmax,double *v,double C,double S,double RON,double GAIN,int len_v,int len_rows,int len_cols,int N,int K,int mode,int range,int debug,double NSigma,int isvarimage);                                 /* Function that iterates the whole Marsh's algorithm    */
+double** MarshIteration(double** M,double** VarImage,double* pmin,double* pmax,double *v,double C,double S,double RON,double GAIN,int len_v,int len_rows,int len_cols,int N,int K,int mode,int range,int debug,double NSigma,int isvarimage,int scaled);                                 /* Function that iterates the whole Marsh's algorithm    */
 double** Transpose(double** O,int rowsIN, int colsIN);               /* Function that obtains the tranpose of a matrix        */
 void Renormalize(double** P,double* pmin,double* pmax,int len_rows,int len_cols);     
 void VarRevision(double** A,double** VarImage,double** V,double* RS,double** P,double* pmin,double* pmax,int len_cols,double RON,double GAIN,int isvarimage);       /* Function that revise the variance estimates           */
@@ -77,7 +78,7 @@ int BCosmicRayRejection(double** A,double** B,double** V,double** P,double* F,do
  *----------------------------------------------------------------------
  */
 
-static PyObject *Marsh_ObtainP(PyObject *self, PyObject *args){
+static PyObject *obtain_profile(PyObject *args, int scaled){
   struct timeval tim;
   gettimeofday(&tim, NULL);
   double t1=tim.tv_sec+(tim.tv_usec/1000000.0);
@@ -114,7 +115,7 @@ static PyObject *Marsh_ObtainP(PyObject *self, PyObject *args){
    *
    * ------------------------------------------------------------------------------
    */
-  PyArg_ParseTuple(args,"OOiiidddddiiii",&marray,&varray,&len_rows,&len_cols,&len_v,&Length,&RON,&GAIN,&NSigma,&S,&N,&mode,&col_min,&col_max);
+  if (!PyArg_ParseTuple(args,"OOiiidddddiiii",&marray,&varray,&len_rows,&len_cols,&len_v,&Length,&RON,&GAIN,&NSigma,&S,&N,&mode,&col_min,&col_max)) return NULL;
   if(col_min!=0){
     col_min=col_min+1;
   }
@@ -200,6 +201,11 @@ static PyObject *Marsh_ObtainP(PyObject *self, PyObject *args){
     len_cols=Range[1]-Range[0]+1;
   }
 
+  if(scaled && (len_cols < 2 || N < 1 || len_cols < N)){
+    free(Range);
+    PyErr_SetString(PyExc_ValueError, "Too few fitted columns for the scaled profile polynomial");
+    return NULL;
+  }
   double** M = MakeArray(len_rows,len_cols);        /* Create a matrix array for our image (FREED on MarshIt.)    */
   double** DummyM = MakeArray(len_rows,len_cols);   /* This is just a dummy array to be consistent with the variance image */
   if(Range[0]==-1){
@@ -224,7 +230,7 @@ static PyObject *Marsh_ObtainP(PyObject *self, PyObject *args){
   pmin=MakeVector(len_cols);
   pmax=MakeVector(len_cols);
   getMinMax(pmin,pmax,v,C,S,K,len_v,len_cols,range);
-  double** PF = MarshIteration(Transpose(M,len_rows,len_cols),Transpose(DummyM,len_rows,len_cols),pmin,pmax,v,C,S,RON,GAIN,len_v,len_rows,len_cols,N,K,mode,range,debug,NSigma,isvarimage); // FREED (here, later).
+  double** PF = MarshIteration(Transpose(M,len_rows,len_cols),Transpose(DummyM,len_rows,len_cols),pmin,pmax,v,C,S,RON,GAIN,len_v,len_rows,len_cols,N,K,mode,range,debug,NSigma,isvarimage,scaled); // FREED (here, later).
   double** PFinal = MakeArray(real_rows,real_cols);  // FREED (here, later).
   if(Range[0]==-1){
     for(i=0;i<len_rows;i++){                       
@@ -496,7 +502,7 @@ static PyObject *Marsh_ObtainSpectrum(PyObject *self, PyObject *args){
  *----------------------------------------------------------------------
  */
 
-static PyObject *Marsh_SObtainP(PyObject *self, PyObject *args){
+static PyObject *obtain_masked_profile(PyObject *args, int scaled){
   struct timeval tim;
   gettimeofday(&tim, NULL);
   double t1=tim.tv_sec+(tim.tv_usec/1000000.0);
@@ -526,7 +532,7 @@ static PyObject *Marsh_SObtainP(PyObject *self, PyObject *args){
    *           Set this to 1 to apply Horne's Algorithm (trace paralell to the rows) to the data.
    * ------------------------------------------------------------------------------
    */
-  PyArg_ParseTuple(args,"OOOOiiidddddiiii",&marray,&barray,&vararray,&varray,&len_rows,&len_cols,&len_v,&Length,&RON,&GAIN,&NSigma,&S,&N,&mode,&col_min,&col_max);
+  if (!PyArg_ParseTuple(args,"OOOOiiidddddiiii",&marray,&barray,&vararray,&varray,&len_rows,&len_cols,&len_v,&Length,&RON,&GAIN,&NSigma,&S,&N,&mode,&col_min,&col_max)) return NULL;
   if(col_min!=0){
     col_min=col_min+1;
   }
@@ -615,6 +621,11 @@ static PyObject *Marsh_SObtainP(PyObject *self, PyObject *args){
     len_cols=Range[1]-Range[0]+1;
   }
 
+  if(scaled && (len_cols < 2 || N < 1 || len_cols < N)){
+    free(Range);
+    PyErr_SetString(PyExc_ValueError, "Too few fitted columns for the scaled profile polynomial");
+    return NULL;
+  }
   double** M = MakeArray(len_rows,len_cols);        /* Create a matrix array for our image (FREED on MarshIt.)    */
   double** Var = MakeArray(len_rows,len_cols);
 	
@@ -650,7 +661,7 @@ static PyObject *Marsh_SObtainP(PyObject *self, PyObject *args){
   pmin=MakeVector(len_cols);
   pmax=MakeVector(len_cols);
   getMinMax(pmin,pmax,v,C,S,K,len_v,len_cols,range);
-  double** PF = MarshIteration(Transpose(M,len_rows,len_cols),Transpose(Var,len_rows,len_cols),pmin,pmax,v,C,S,RON,GAIN,len_v,len_rows,len_cols,N,K,mode,range,debug,NSigma,isvarimage); // FREED (here, later).
+  double** PF = MarshIteration(Transpose(M,len_rows,len_cols),Transpose(Var,len_rows,len_cols),pmin,pmax,v,C,S,RON,GAIN,len_v,len_rows,len_cols,N,K,mode,range,debug,NSigma,isvarimage,scaled); // FREED (here, later).
   double** PFinal = MakeArray(real_rows,real_cols);  // FREED (here, later).
   if(Range[0]==-1){
     for(i=0;i<len_rows;i++){                       
@@ -1305,7 +1316,25 @@ static PyObject *Marsh_SimpleExtraction(PyObject *self, PyObject *args){
   return MyResult;
 }
 
+static PyObject *Marsh_ObtainP(PyObject *self, PyObject *args){
+  return obtain_profile(args, 0);
+}
+
+static PyObject *Marsh_ObtainPScaled(PyObject *self, PyObject *args){
+  return obtain_profile(args, 1);
+}
+
+static PyObject *Marsh_SObtainP(PyObject *self, PyObject *args){
+  return obtain_masked_profile(args, 0);
+}
+
+static PyObject *Marsh_SObtainPScaled(PyObject *self, PyObject *args){
+  return obtain_masked_profile(args, 1);
+}
+
 static PyMethodDef MarshMethods[] = {
+  {"ObtainPScaled", Marsh_ObtainPScaled, METH_VARARGS, "ObtainP with the fitted columns scaled to [-1, 1]."},
+  {"SObtainPScaled", Marsh_SObtainPScaled, METH_VARARGS, "SObtainP with the fitted columns scaled to [-1, 1]."},
   {"ObtainP", Marsh_ObtainP, METH_VARARGS, "First step in the Method for optimum spectra obtention from Echelle Spectrographs: The obtention of the light fractions P."},
   {"SObtainP", Marsh_SObtainP, METH_VARARGS, "Same as ObtainP, but accepts a bad pixel map and variance image."},
   {"BObtainSpectrum", Marsh_BObtainSpectrum, METH_VARARGS, "Final step in the Method for optimum spectra obtention from Echelle Spectrographs: The obtention of the spectrum."},
@@ -1315,7 +1344,6 @@ static PyMethodDef MarshMethods[] = {
   {NULL, NULL, 0, NULL}
 };
 
-#if PY_MAJOR_VERSION >= 3
 static struct PyModuleDef moduledef = {
   PyModuleDef_HEAD_INIT,
   "Marsh",
@@ -1330,15 +1358,9 @@ static struct PyModuleDef moduledef = {
 
 PyMODINIT_FUNC PyInit_Marsh(void)
 {
-  PyObject* module = PyModule_Create(&moduledef);
-  return module;
+  import_array();
+  return PyModule_Create(&moduledef);
 }
-
-#else
-void initMarsh(void){
-  Py_InitModule("Marsh", MarshMethods);
-}
-#endif
 
 
 /*********************************************************************
@@ -1809,7 +1831,7 @@ int OutlierRejection(double** A,double** V,double** P,double** E,double** VarE,d
  * ---------------------------------------------------------------------------
  */
 
-double** MarshIteration(double** M,double** VarImage,double* pmin,double* pmax,double *v,double C,double S,double RON,double GAIN,int len_v,int len_rows,int len_cols,int N,int K,int mode,int range,int debug,double NSigma, int isvarimage){
+double** MarshIteration(double** M,double** VarImage,double* pmin,double* pmax,double *v,double C,double S,double RON,double GAIN,int len_v,int len_rows,int len_cols,int N,int K,int mode,int range,int debug,double NSigma, int isvarimage, int scaled){
   int Iteration=1,IterNum=0;
   double** P=MakeArray(len_cols,len_rows); // FREED on Transpose.
   double** V=MakeArray(len_cols,len_rows); // FREED here, later.
@@ -1829,7 +1851,7 @@ double** MarshIteration(double** M,double** VarImage,double* pmin,double* pmax,d
 								    (columns) of the transposed (untransposed) M matrix          */
   PixelResampling(M,pmin,pmax,len_cols);
   double** Q=getQ(v,C,S,len_v,K,len_cols,range,pmin,pmax,mode);                                             /* First we obtain the Q matrix (note: independant of fit)      */
-  getJ(J,N,len_cols);
+  getJ(J,N,len_cols,scaled);
   getImageVariances(M,V,VarImage,pmin,pmax,RON,GAIN,len_cols,isvarimage);
   getRowSum(M,RS,v,pmin,pmax,len_cols,len_v);
   getE(M,RS,E,pmin,pmax,v,len_rows,len_cols);
@@ -2204,12 +2226,15 @@ void getSimpleMinMax(double* pmin,double* pmax,double *v,int len_v,int len_cols,
   }
 }
 
-void getJ(double** J,int N,int len_cols){
+void getJ(double** J,int N,int len_cols,int scaled){
   int ulimit=2*(N-1)+1,power;
   int j;
   for(power=0;power<ulimit;power++){
     for(j=0;j<len_cols;j++){
-      J[power][j]=pow((double)j,power);
+      /* Use the same basis for the normal equations and model evaluation.
+       The extraction aperture and output pixels stay in detector coordinates. */
+      double x = scaled ? 2.0*j/(len_cols-1)-1.0 : (double)j;
+      J[power][j]=pow(x,power);
     }
   }
 }

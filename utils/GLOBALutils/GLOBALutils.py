@@ -26,7 +26,7 @@ except ImportError:
     from io import StringIO
 import string
 import pycurl
-from multiprocessing import Pool
+from multiprocessing import get_context
 sys.path.append("../utils/CCF")
 sys.path.append("../utils/OptExtract")
 #print(sys.path)
@@ -568,7 +568,7 @@ def good_orders(coef,nord,ny,nx,ext_aperture):
     ejx = np.arange(nx)
     bad_inx = []
     for i in range(nord):
-        Centers[i,:]=scipy.polyval(coef[i],ejx)
+        Centers[i,:]=np.polyval(coef[i],ejx)
         I = np.where(Centers[i,:]+ext_aperture>ny)[0]
         if len(I)>0:
             bad_inx.append(i)
@@ -599,7 +599,7 @@ def get_zero_order_number(ords,wavs):
     I = np.argmin(pends**2)
     print(o0s[I])
     xlabel('raw order number')
-    ylabel(' $\lambda_c$*(order number + zero order)')
+    ylabel(r' $\lambda_c$*(order number + zero order)')
     subplot(212)
     plot(o0s,np.absolute(pends))
     xlabel('zero order')
@@ -1033,6 +1033,8 @@ def FlatNormalize_single(S_flat,mid=1023,span=500):
     """
     Given flat-field spectra return normalized version and normalized+smooth version
     """
+    # SciPy's median filter needs native byte order for FITS inputs.
+    S_flat = np.asarray(S_flat, dtype=S_flat.dtype.newbyteorder('='))
     S_flat_n  = np.zeros( np.shape(S_flat) )
     norders = S_flat.shape[0]
     max_vals = []
@@ -1070,8 +1072,8 @@ def retrace(dat, c_all,span=9):
     Centers = np.zeros((len(c_all),dat.shape[1]))
     Cen = np.zeros((len(c_all),dat.shape[1]))
     for i in range(c_all.shape[0]):
-        Centers[i,:] = np.around(scipy.polyval(c_all[i,:],np.arange(dat.shape[1])))
-        Cen [i,:]    = scipy.polyval(c_all[i,:],np.arange(dat.shape[1]))
+        Centers[i,:] = np.around(np.polyval(c_all[i,:],np.arange(dat.shape[1])))
+        Cen [i,:]    = np.polyval(c_all[i,:],np.arange(dat.shape[1]))
     i = -span
     CCF = []
     pix = []
@@ -1275,9 +1277,11 @@ def JPLiers(path, mjdini, mjdend):
     pass
 
 # Extraction Functions
-def PCoeff(data, trace_coeffs, Aperture, RON, Gain, NSigma, S, N, Marsh_alg,min_col,max_col):
-    Result      = Marsh.ObtainP((data.flatten()).astype('double'), \
-                                   scipy.polyval(trace_coeffs,np.arange(data.shape[1])).astype('double'), \
+def PCoeff(data, trace_coeffs, Aperture, RON, Gain, NSigma, S, N, Marsh_alg,min_col,max_col,
+           scale_profile_columns=False):
+    fit = Marsh.ObtainPScaled if scale_profile_columns else Marsh.ObtainP
+    Result      = fit((data.flatten()).astype('double'), \
+                                   np.polyval(trace_coeffs,np.arange(data.shape[1])).astype('double'), \
                                    data.shape[0], data.shape[1], data.shape[1], Aperture, RON, Gain, \
                                    NSigma, S, N, Marsh_alg,min_col,max_col)
     FinalMatrix = np.asarray(Result)                      # After the function, we convert our list to a Numpy array.
@@ -1285,25 +1289,10 @@ def PCoeff(data, trace_coeffs, Aperture, RON, Gain, NSigma, S, N, Marsh_alg,min_
     return FinalMatrix
 
 def PCoeff2(pars):
-    trace_coeffs = pars[0]
-    Aperture = pars[1]
-    RON=pars[2]
-    Gain = pars[3]
-    NSigma = pars[4]
-    S = pars[5]
-    N = pars[6]
-    Marsh_alg = pars[7]
-    min_col = pars[8]
-    max_col = pars[9]
-    Result      = Marsh.ObtainP((GDATA.flatten()).astype('double'), \
-                                   scipy.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'), \
-                                   GDATA.shape[0], GDATA.shape[1], GDATA.shape[1], Aperture, RON, Gain, \
-                                   NSigma, S, N, Marsh_alg,min_col,max_col)
-    FinalMatrix = np.asarray(Result)                      # After the function, we convert our list to a Numpy array.
-    FinalMatrix.resize(GDATA.shape[0],GDATA.shape[1])   # And return the array in matrix-form.
-    return FinalMatrix
+    return PCoeff(GDATA, *pars)
 
-def obtain_P(data, trace_coeffs, Aperture, RON, Gain, NSigma, S, N, Marsh_alg,min_col,max_col,npools):
+def obtain_P(data, trace_coeffs, Aperture, RON, Gain, NSigma, S, N, Marsh_alg,min_col,max_col,npools,
+             *, scale_profile_columns=False):
     global GDATA
     GDATA = data
     npars_paralel = []
@@ -1314,15 +1303,16 @@ def obtain_P(data, trace_coeffs, Aperture, RON, Gain, NSigma, S, N, Marsh_alg,mi
         max_col = np.zeros(len(trace_coeffs)) + int(max_col)
 
     for i in range(len(trace_coeffs)):
-        npars_paralel.append([trace_coeffs[i,:],Aperture,RON,Gain,NSigma,S,N,Marsh_alg,int(min_col[i]),int(max_col[i])])
-    p = Pool(npools)
-    spec = np.array((p.map(PCoeff2, npars_paralel)))
-    p.terminate()
+        npars_paralel.append([trace_coeffs[i,:],Aperture,RON,Gain,NSigma,S,N,Marsh_alg,
+                              int(min_col[i]),int(max_col[i]),scale_profile_columns])
+    # Extraction workers inherit the detector image and profiles from the parent.
+    with get_context("fork").Pool(npools) as pool:
+        spec = np.array(pool.map(PCoeff2, npars_paralel))
     return np.sum(spec,axis=0)
 
 def getSpectrum(P,data,trace_coeffs,Aperture,RON,Gain,S,NCosmic, min_col,max_col):
     Result,size = Marsh.ObtainSpectrum( (data.flatten()).astype('double'), \
-                                            scipy.polyval(trace_coeffs,np.arange(data.shape[1])).astype('double'), \
+                                            np.polyval(trace_coeffs,np.arange(data.shape[1])).astype('double'), \
                                             P.flatten().astype('double'), data.shape[0],\
                                             data.shape[1],data.shape[1],Aperture,RON,\
                                             Gain,S,NCosmic,min_col,max_col)
@@ -1340,7 +1330,7 @@ def getSpectrum2(pars):
     min_col = pars[6]
     max_col = pars[7]
     Result,size = Marsh.ObtainSpectrum( (GDATA.flatten()).astype('double'), \
-                                            scipy.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'), \
+                                            np.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'), \
                                             P.flatten().astype('double'), GDATA.shape[0],\
                                             GDATA.shape[1],GDATA.shape[1],Aperture,RON,\
                                             Gain,S,NCosmic,min_col,max_col)
@@ -1350,7 +1340,7 @@ def getSpectrum2(pars):
 
 def getSimpleSpectrum(data,trace_coeffs,Aperture,min_col,max_col):
     Result   =   Marsh.SimpleExtraction((data.flatten()).astype('double'),\
-                                            scipy.polyval(trace_coeffs,np.arange(data.shape[1])).astype('double'), \
+                                            np.polyval(trace_coeffs,np.arange(data.shape[1])).astype('double'), \
                                             data.shape[0],data.shape[1],\
                                             data.shape[1],Aperture,min_col,max_col)
     FinalMatrix = np.asarray(Result) # After the function, we convert our list to a Numpy array.
@@ -1363,9 +1353,9 @@ def getSimpleSpectrum2(pars):
     max_col = pars[3]
     #print('trying the extraction2')
     #print(GDATA.shape[0],GDATA.shape[1], GDATA.shape[1],Aperture,min_col,max_col)
-    #print( scipy.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'))
+    #print( np.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'))
     Result   =   Marsh.SimpleExtraction((GDATA.flatten()).astype('double'),\
-                                            scipy.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'), \
+                                            np.polyval(trace_coeffs,np.arange(GDATA.shape[1])).astype('double'), \
                                             GDATA.shape[0],GDATA.shape[1],\
                                             GDATA.shape[1],Aperture,min_col,max_col)
     print('done with extraction2')
@@ -1382,9 +1372,8 @@ def simple_extraction(data,coefs,ext_aperture,min_extract_col,max_extract_col,np
         max_extract_col = np.zeros(len(coefs)) + int(max_extract_col)
     for i in range(len(coefs)):
         npars_paralel.append([coefs[i,:],ext_aperture,int(min_extract_col[i]),int(max_extract_col[i])])
-    p = Pool(npools)
-    spec = np.array((p.map(getSimpleSpectrum2, npars_paralel)))
-    p.terminate()
+    with get_context("fork").Pool(npools) as pool:
+        spec = np.array(pool.map(getSimpleSpectrum2, npars_paralel))
     return spec
 
 def optimal_extraction(data,Pin,coefs,ext_aperture,RON,GAIN,MARSH,COSMIC,min_extract_col,max_extract_col,npools):
@@ -1399,9 +1388,8 @@ def optimal_extraction(data,Pin,coefs,ext_aperture,RON,GAIN,MARSH,COSMIC,min_ext
 
     for i in range(len(coefs)):
         npars_paralel.append([coefs[i,:],ext_aperture,RON,GAIN,MARSH,COSMIC,int(min_extract_col[i]),int(max_extract_col[i])])
-    p = Pool(npools)
-    spec = np.array((p.map(getSpectrum2, npars_paralel)))
-    p.terminate()
+    with get_context("fork").Pool(npools) as pool:
+        spec = np.array(pool.map(getSpectrum2, npars_paralel))
     return spec
 
 # CCF functions
@@ -1514,8 +1502,8 @@ def XC_Herm_Fit(X,Y,back_lag=5, usemin=True, horder=20, sigma_res = 2, horder_re
         xnorm = (x-p[1])/p[2]
         for l in range(3,horder+1):
 #            norm  = 1.0 / np.sqrt(scipy.misc.factorial(l) * (2 ** l) )
-#            her  += p[4 + (l-3)] * norm*scipy.polyval( scipy.special.hermite( l ), x )
-            her  += p[4 + (l-3) ] * norms[l-3] * scipy.polyval( herms[l-3], xnorm )
+#            her  += p[4 + (l-3)] * norm*np.polyval( scipy.special.hermite( l ), x )
+            her  += p[4 + (l-3) ] * norms[l-3] * np.polyval( herms[l-3], xnorm )
         return gau*(1.0 + her) + 1.0 + p[3]
 
     def errfunc(p, x, y, h, norms, herms):
@@ -1600,7 +1588,7 @@ def XC_Final_Fit( X, Y, usemin=True, sigma_res = 1.5, horder=20, moonv = 0., moo
         her = 0.0
         xnorm = (x-p[1])/p[2]
         for l in range(3,horder+1):
-            her  += p[4 + (l-3) - 1] * norms[l-3] * scipy.polyval( herms[l-3], xnorm )
+            her  += p[4 + (l-3) - 1] * norms[l-3] * np.polyval( herms[l-3], xnorm )
         return gau*(1.0 + her) + 1.0 # + p[3]
 
     def errfunc(p, x, y, h, norms, herms):
@@ -1617,7 +1605,7 @@ def XC_Final_Fit( X, Y, usemin=True, sigma_res = 1.5, horder=20, moonv = 0., moo
         her = 0.0
         xnorm = (x-p[1])/p[2]
         for l in range(3,horder+1):
-            her  += p[4 + (l-3) - 1] * norms[l-3] * scipy.polyval( herms[l-3], xnorm )
+            her  += p[4 + (l-3) - 1] * norms[l-3] * np.polyval( herms[l-3], xnorm )
         return gau*(1.0 + her) + 1.0 # + p[3]
 
     def errfunc2(p, x, y, h, norms, herms, moonv,moons):
@@ -1905,9 +1893,60 @@ def fit_these_lines(waves_ob,filename,spec,order,wei, rough_shift = 0.0, del_wid
 
 
 
+def constrained_gaussian_fit(x, y, weight, predicted, binning=1):
+    """Fit pixel-integrated lines with one shared width, or reject the group.
+
+    Inputs are background-subtracted counts and inverse standard deviations.
+    Catalogue positions already include the order's cross-correlation offset.
+    Return interleaved areas, centres and widths like LineFit_SingleSigma.
+    """
+    predicted = np.asarray(predicted, dtype=float)
+    n = len(predicted)
+    if not n or not np.isfinite(predicted).all() or np.any(np.diff(predicted) <= 0):
+        return None
+    valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(weight) & (weight > 0)
+    if np.count_nonzero(valid) <= 2*n + 1:
+        return None
+    anchor = predicted.mean()
+    u = predicted - anchor
+    x = x[valid] - anchor
+    y = y[valid]
+    weight = weight[valid]
+    # Prevent a weak component moving onto its neighbour or leaving the window.
+    split = (u[:-1] + u[1:]) / 2
+    lower = np.maximum(np.r_[x[0], split], u - 3.0/binning)
+    upper = np.minimum(np.r_[split, x[-1]], u + 3.0/binning)
+    if np.any(u <= lower) or np.any(u >= upper) or not np.any(y > 0):
+        return None
+
+    def model(p):
+        area, centre, sigma = p[:n], p[n:-1], p[-1]
+        left = (x[:, None] - centre - .5) / sigma
+        right = left + 1.0/sigma
+        profile = (special.erf(right / np.sqrt(2.)) - special.erf(left / np.sqrt(2.))) / 2
+        a = np.exp(-left**2 / 2) / np.sqrt(2*np.pi)
+        b = np.exp(-right**2 / 2) / np.sqrt(2*np.pi)
+        jac = np.column_stack((profile, (a-b)*area/sigma,
+                               np.sum((left*a-right*b)*area/sigma, axis=1)))
+        return (profile @ area - y)*weight, jac*weight[:, None]
+
+    initial = np.r_[np.maximum(1., np.interp(u, x, y)*2.5), u, 1.1/binning]
+    bounds = (np.r_[np.zeros(n), lower, .4/binning],
+              np.r_[np.full(n, np.inf), upper, 2.5/binning])
+    fit = optimize.least_squares(lambda p: model(p)[0], initial, jac=lambda p: model(p)[1],
+                                 bounds=bounds, x_scale='jac', max_nfev=100,
+                                 ftol=1.e-12, xtol=1.e-12, gtol=1.e-12)
+    # A boundary solution or a singular blend cannot identify all components.
+    if (not fit.success or np.any(fit.active_mask) or not np.isfinite(fit.x).all()
+            or np.linalg.matrix_rank(fit.jac) < len(initial)):
+        return None
+    return np.column_stack((fit.x[:n], fit.x[n:-1] + anchor, np.full(n, fit.x[-1]))).ravel()
+
+
 def Initial_Wav_Calibration(filename,spec,order,wei, porder=3, rmsmax=75, minlines=10, FixEnds=True,\
             Dump_Argon=False, Dump_AllLines=False, Cheby=False, rough_shift = 0.0,\
-            del_width=5.0, binning=1,line_width=4, fact=1,do_xc=True,sigmai=2.2,pixelization=False):
+            del_width=5.0, binning=1,line_width=4, fact=1,do_xc=True,sigmai=2.2,pixelization=False,
+            constrained=False):
 
     f = open(filename).readlines()
     pixel_centers = array([])
@@ -1959,7 +1998,6 @@ def Initial_Wav_Calibration(filename,spec,order,wei, porder=3, rmsmax=75, minlin
                 X = array(range(xmin-line_width,xmax+line_width+1))
                 Y = spec[xmin-line_width:xmax+line_width+1]
                 if len(np.where(Y!=0)[0])>0:
-                    N_l += len(pix)
                     if (nlines == 1):
                         num       = np.sum(X*Y)
                         den       = np.sum(Y)
@@ -1975,7 +2013,13 @@ def Initial_Wav_Calibration(filename,spec,order,wei, porder=3, rmsmax=75, minlin
                     mu = pix
                     sigma = np.zeros(nlines) + sigmai * fact / float(binning)
 
-                    p1, suc = LineFit_SingleSigma( X, Y, B, mu, sigma, weight,pixelization=pixelization)
+                    if constrained:
+                        p1 = constrained_gaussian_fit(X, Y, weight, mu, binning)
+                        if p1 is None:
+                            continue
+                    else:
+                        p1, suc = LineFit_SingleSigma( X, Y, B, mu, sigma, weight,pixelization=pixelization)
+                    N_l += len(pix)
                     #print p1
                     #if (suc<1) or (suc > 4):
                     #    print "Problem", order, X, delta
@@ -2016,12 +2060,15 @@ def Initial_Wav_Calibration(filename,spec,order,wei, porder=3, rmsmax=75, minlin
         I.remove( bi )
         N_l -= 1
 
+    if constrained and N_l <= porder:
+        raise ValueError(f"Order {order} has only {N_l} usable lines after constrained Gaussian fitting")
+
     if (Cheby):
         coeffs_pix2wav   = Cheby_Fit(pixel_centers[I], wavelengths[I], porder,len(spec))
         coeffs_pix2sigma = Cheby_Fit(pixel_centers[I], sigmas[I], porder,len(spec))
     else:
-        coeffs_pix2wav   = scipy.polyfit(pixel_centers[I], wavelengths[I], porder)
-        coeffs_pix2sigma = scipy.polyfit(pixel_centers[I], sigmas[I], porder)
+        coeffs_pix2wav   = np.polyfit(pixel_centers[I], wavelengths[I], porder)
+        coeffs_pix2sigma = np.polyfit(pixel_centers[I], sigmas[I], porder)
 
     rmsms, residuals = rms_ms(coeffs_pix2wav, pixel_centers[I], wavelengths[I], len(spec), Cheby=Cheby)
 
@@ -2047,8 +2094,8 @@ def Initial_Wav_Calibration(filename,spec,order,wei, porder=3, rmsmax=75, minlin
             coeffs_pix2wav   = Cheby_Fit(pixel_centers[I], wavelengths[I], porder,len(spec))
             coeffs_pix2sigma = Cheby_Fit(pixel_centers[I], sigmas[I], porder,len(spec))
         else:
-            coeffs_pix2wav   = scipy.polyfit(pixel_centers[I], wavelengths[I], porder)
-            coeffs_pix2sigma = scipy.polyfit(pixel_centers[I], sigmas[I], porder)
+            coeffs_pix2wav   = np.polyfit(pixel_centers[I], wavelengths[I], porder)
+            coeffs_pix2sigma = np.polyfit(pixel_centers[I], sigmas[I], porder)
         count +=1
         #print(count, rmsms, N_l)
     rmsms, residuals = rms_ms(coeffs_pix2wav, pixel_centers[I], wavelengths[I], len(spec), Cheby=Cheby)
@@ -2105,8 +2152,8 @@ def rms_ms(coeffs_pix2wav, pixel_centers, wavelengths, npix, Cheby=False):
         residuals = Cheby_eval(coeffs_pix2wav,pixel_centers,npix) - wavelengths
         central_wav = 0.5 * (Cheby_eval(coeffs_pix2wav,50.,npix) + Cheby_eval(coeffs_pix2wav,npix-50,npix))
     else:
-        residuals = scipy.polyval(coeffs_pix2wav,pixel_centers) - wavelengths
-        central_wav = 0.5 * (scipy.polyval(coeffs_pix2wav,50.) + scipy.polyval(coeffs_pix2wav,npix-50))
+        residuals = np.polyval(coeffs_pix2wav,pixel_centers) - wavelengths
+        central_wav = 0.5 * (np.polyval(coeffs_pix2wav,50.) + np.polyval(coeffs_pix2wav,npix-50))
 
     rms_ms = np.sqrt( np.var( residuals ) ) * 299792458.0 / central_wav
 
@@ -2227,7 +2274,28 @@ def LineFit_SingleSigma(X, Y, B, mu, sigma, weight,pixelization=False):
 
     return p_output, success
 
-def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=1000, maxrms=150, order0=89, ntotal= 70, npix=2048, Cheby=False, Inv = False,nx=5,nm=6):
+def _direct_wavelength_fit(chebs, orders, wavelengths, weights, ncoef, nx, nm):
+    """Build the existing joint polynomial once, then refit only retained rows."""
+    # Evaluating unit vectors preserves the coefficient order for both nx/nm
+    # branches of Joint_Polynomial_Cheby. CERES weights multiply residuals.
+    design = np.column_stack([Joint_Polynomial_Cheby(unit, chebs, nx, nm)
+                              for unit in np.eye(ncoef)]) / orders[:, None]
+    weighted = design * weights[:, None]
+    target = wavelengths * weights
+    if not (np.isfinite(weighted).all() and np.isfinite(target).all()):
+        raise ValueError("Non-finite data in direct wavelength fit")
+
+    def solve(rows):
+        coeff, _, rank, _ = np.linalg.lstsq(weighted[rows], target[rows], rcond=None)
+        if rank != ncoef:
+            raise ValueError(f"Underdetermined wavelength fit (rank {rank} of {ncoef})")
+        # Rejection and reported scatter use unweighted residuals.
+        return coeff, design[rows] @ coeff - wavelengths[rows]
+
+    return solve
+
+
+def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=1000, maxrms=150, order0=89, ntotal= 70, npix=2048, Cheby=False, Inv = False,nx=5,nm=6, direct=False):
     """
     Given x_i, lamda_i and m_i fit for a solution of the form
 
@@ -2251,8 +2319,14 @@ def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=
     #print order0, ntotal, npix, nx, nm, minlines, maxrms, Cheby, Inv
     #print gfd
 
+    if direct and not Cheby:
+        raise ValueError("Direct wavelength fitting requires the joint Chebyshev model")
     if (Cheby):
         chebs = Calculate_chebs(pix_centers, orders+order0, Inverse=Inv,order0=order0,ntotal=ntotal,npix=npix,nx=nx,nm=nm)
+    if direct:
+        solve = _direct_wavelength_fit(chebs, orders + order0, wavelengths, Wgt, len(p0), nx, nm)
+        p1, residuals = solve(slice(None))
+    elif Cheby:
         p1, success =  scipy.optimize.leastsq(errfunc_cheb, p0, args=(chebs, wavelengths, orders + order0, Wgt))
         residuals    = errfunc_cheb_nw(p1, chebs, wavelengths, orders + order0)
     else:
@@ -2284,7 +2358,9 @@ def Fit_Global_Wav_Solution(pix_centers, wavelengths, orders, Wgt, p0, minlines=
         #print orders[I[index_worst]],wavelengths[I[index_worst]],rms_ms
         I.pop( index_worst )
         N_l -= 1
-        if (Cheby):
+        if direct:
+            p1, residuals = solve(I)
+        elif Cheby:
             chebs = Calculate_chebs(pix_centers[I], orders[I]+order0, Inverse=Inv,nx=nx,nm=nm,ntotal=ntotal,npix=npix,order0=order0)
             p1, success =  scipy.optimize.leastsq(errfunc_cheb, p0, args=(chebs, wavelengths[I], orders[I] + order0, Wgt[I]))
             residuals    = errfunc_cheb_nw(p1, chebs, wavelengths[I], orders[I] + order0 )
@@ -2440,7 +2516,10 @@ def Calculate_chebs(x,m, order0=89, ntotal=70,npix=2048.,Inverse=False,nx=5,nm=6
     return u,u2,u3,u4,v,v2,v3,v4,v5,v6
     """
     
-    return np.array(coefs)
+    # A single order has scalar m terms and vector x terms. Preserve the
+    # object-array layout that NumPy 1.x used for that mixed case.
+    dtype = object if np.shape(x_norm) != np.shape(m_norm) else None
+    return np.array(coefs, dtype=dtype)
 
 def Joint_Polynomial_Cheby(p,chebs,nx,nm):
     """
@@ -2645,7 +2724,8 @@ def Lines_mBack(thar, sd, thres_rel=3, line_w=10):
     # initial background estimate, simple 25% percentile on a 100-pixel filter
     bkg = np.zeros( len(sd) )
 
-    bkg[L] = scipy.signal.order_filter(thar[L],np.ones(101),25)
+    native_thar = np.asarray(thar[L], dtype=thar.dtype.newbyteorder('='))
+    bkg[L] = scipy.signal.order_filter(native_thar,np.ones(101),25)
 
     d = thar - bkg
     lines = FindLines_simple_sigma(d,sd, thres=thres_rel)
@@ -3872,7 +3952,7 @@ def save_log_to_csv(log_dir=None):
         # Write the DataFrame to a new CSV file with the timestamp in the filename
         df.to_csv(path+'reduced_data_'+timestamp+'.csv', index=False, sep='\t')
 
-def join_orders(data):
+def join_orders(data, flat_bad=None):
     num_orders = data.shape[1] #should be 25 orders
     print(num_orders)
     wl_grid = np.arange(3900, 6770, 0.03)
@@ -3887,6 +3967,9 @@ def join_orders(data):
         ivar[flux==0]=0
         this_flx = np.interp(wl_grid, wl, flux, left=0, right=0)
         this_ivar = np.interp(wl_grid, wl, ivar, left=0, right=0)
+        if flat_bad is not None:
+            # Do not let interpolation leak weight across unsupported pixels.
+            this_ivar[np.interp(wl_grid, wl, flat_bad[order]) > 0] = 0.
         flux_grid += this_flx*this_ivar
         # flux_grid += this_flx
         weight_grid += this_ivar

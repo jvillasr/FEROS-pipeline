@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -17,8 +18,15 @@ from astropy.io import fits
 
 from feros_diagnostics_common import ensure_output_dir, sha256_file, write_json
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "feros"))
+from lamp_reference import add_reference_arguments
+from profile_mode import MARKER, add_profile_argument
+from detector import MARKER as DETECTOR_MARKER, add_detector_arguments
+
 SCIENCE_DPR_TYPES = {"OBJECT,WAVE", "VELOC,WAVE", "OBJECT,SKY", "VELOC,SKY"}
 CALIBRATION_PATTERNS = [
+    MARKER,
+    DETECTOR_MARKER,
     "MasterBias.fits",
     "Flat.fits",
     "trace.pkl",
@@ -109,7 +117,13 @@ def dirout_arg(path: Path) -> str:
     return str(path.resolve()) + os.sep
 
 
-def feros_command(root: Path, raw_dir: Path, dirout: Path, target: str, npools: int, calibdir: Path | None = None) -> list[str]:
+def feros_command(root: Path, raw_dir: Path, dirout: Path, target: str, npools: int,
+                  calibdir: Path | None = None, *, check_lamp_quality: bool = False,
+                  reference_lamp: str | None = None, scale_profile_columns: bool = False,
+                  direct_wavelength_fit: bool = False, constrained_gaussian_fit: bool = False,
+                  check_lamp_reliability: bool = False, header_readout: bool = False,
+                  saturation_aware_flats: bool = False, iers_file: Path | None = None,
+                  barycentric_midpoint: bool = True) -> list[str]:
     command = [
         "uv",
         "run",
@@ -122,10 +136,29 @@ def feros_command(root: Path, raw_dir: Path, dirout: Path, target: str, npools: 
         target,
         "-npools",
         str(npools),
-        "-avoid_plot",
     ]
     if calibdir is not None:
         command.extend(["-calibdir", dirout_arg(calibdir)])
+    if scale_profile_columns:
+        command.append("--scale-profile-columns")
+    if header_readout:
+        command.append("--header-readout")
+    if saturation_aware_flats:
+        command.append("--saturation-aware-flats")
+    if iers_file:
+        command.extend(["--iers-file", str(iers_file)])
+    if not barycentric_midpoint:
+        command.append("--legacy-barycentric")
+    if direct_wavelength_fit:
+        command.append("--direct-wavelength-fit")
+    if constrained_gaussian_fit:
+        command.append("--constrained-gaussian-fit")
+    if check_lamp_reliability:
+        command.append("--check-lamp-reliability")
+    if check_lamp_quality:
+        command.append("--check-lamp-quality")
+    if reference_lamp is not None:
+        command.extend(["--reference-lamp", reference_lamp])
     return command
 
 
@@ -265,10 +298,8 @@ def collect_target_products(output_root: Path, target_rows: list[dict[str, Any]]
         for target_row in target_rows:
             target_dir = output_root / "targets" / target_row["safe_target"]
             proc_dir = target_dir / "proc"
-            for product in sorted(proc_dir.glob("*_sp.fits")) + sorted(proc_dir.glob("*_XCs_*.pdf")):
+            for product in sorted(proc_dir.glob("*_sp.fits")):
                 collected.append(copy_proc_product(product, collected_proc, target_row["target"], "proc_product"))
-            for product in sorted(target_dir.glob("*_XC_*.pkl")):
-                collected.append(copy_proc_product(product, collected_proc, target_row["target"], "ccf_pickle"))
             results_path = proc_dir / "results.txt"
             if results_path.exists():
                 named_results = collected_proc / f"{target_row['safe_target']}__results.txt"
@@ -342,6 +373,16 @@ def run_parallel_reduction(
     target_npools_arg: int | None = None,
     legacy_npools_arg: int | None = None,
     calibration_access_mode: str = "calibdir",
+    check_lamp_quality: bool = False,
+    reference_lamp: str | None = None,
+    scale_profile_columns: bool = False,
+    direct_wavelength_fit: bool = False,
+    constrained_gaussian_fit: bool = False,
+    check_lamp_reliability: bool = False,
+    header_readout: bool = False,
+    saturation_aware_flats: bool = False,
+    iers_file: Path | None = None,
+    barycentric_midpoint: bool = True,
     dry_run: bool = False,
 ) -> int:
     root = repo_root()
@@ -361,6 +402,12 @@ def run_parallel_reduction(
         raise SystemExit(f"no science targets found in {raw_dir}")
 
     calibration_dir = output_root / "calibration"
+    detector_options = dict(header_readout=header_readout, saturation_aware_flats=saturation_aware_flats,
+                            barycentric_midpoint=barycentric_midpoint,
+                            iers_file=str(iers_file.resolve(strict=True)) if iers_file else None)
+    reference_options = dict(check_lamp_quality=check_lamp_quality, reference_lamp=reference_lamp,
+                             direct_wavelength_fit=direct_wavelength_fit,
+                             constrained_gaussian_fit=constrained_gaussian_fit)
     compatibility_dir = output_root / "diagnostics" / "calibration_compatibility"
     manifest: dict[str, Any] = {
         "status": "planned" if dry_run else "started",
@@ -376,6 +423,10 @@ def run_parallel_reduction(
         "legacy_npools_argument": legacy_npools_arg,
         "estimated_target_worker_pool_slots": target_workers * target_npools,
         "calibration_access_mode": calibration_access_mode,
+        "reference_options": reference_options,
+        "detector_options": detector_options,
+        "iers_sha256": sha256_file(iers_file) if iers_file else None,
+        "scale_profile_columns": scale_profile_columns,
         "discovered_target_count": len(discovered),
         "targets": targets,
         "calibration_dir": str(calibration_dir),
@@ -391,6 +442,9 @@ def run_parallel_reduction(
         ),
     }
 
+    if check_lamp_reliability:
+        # All workers use the same calibration. Only the seed needs to check it.
+        manifest["lamp_reliability_report"] = str(calibration_dir / "lamp_reliability" / "summary.json")
     if dry_run:
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return 0
@@ -401,7 +455,11 @@ def run_parallel_reduction(
     write_json(output_root / "run_manifest.json", manifest)
 
     ensure_output_dir(calibration_dir)
-    calibration_command = feros_command(root, raw_dir, calibration_dir, targets[0]["target"], calibration_npools)
+    calibration_command = feros_command(root, raw_dir, calibration_dir, targets[0]["target"],
+                                        calibration_npools, scale_profile_columns=scale_profile_columns,
+                                        check_lamp_reliability=check_lamp_reliability,
+                                        **detector_options,
+                                        **reference_options)
     calibration_result = run_logged(calibration_command, root, calibration_dir / "run.log")
     manifest["calibration_result"] = calibration_result
     manifest["calibration_files"] = [
@@ -412,6 +470,12 @@ def run_parallel_reduction(
         manifest["status"] = "failed_calibration"
         write_json(output_root / "run_manifest.json", manifest)
         return int(calibration_result["returncode"])
+
+    # shifts.pkl still describes the unfiltered ranking. Record the lamp
+    # actually used by the seed separately from that compatibility diagnostic.
+    seed_product = next((calibration_dir / "proc").glob("*_sp.fits"), None)
+    if seed_product is not None:
+        manifest["reference_used"] = fits.getheader(seed_product)["THAR REF"]
 
     compatibility_result = run_calibration_compatibility_check(root, raw_dir, calibration_dir, compatibility_dir)
     manifest["calibration_compatibility_result"] = compatibility_result
@@ -430,10 +494,15 @@ def run_parallel_reduction(
                 "mode": "calibdir",
                 "calibration_dir": str(calibration_dir),
             }
-            target_row["command"] = feros_command(root, raw_dir, target_dir, target_row["target"], target_npools, calibdir=calibration_dir)
         else:
             target_row["calibration_transfers"] = transfer_calibration_files(calibration_dir, target_dir, calibration_access_mode)
-            target_row["command"] = feros_command(root, raw_dir, target_dir, target_row["target"], target_npools)
+        target_row["command"] = feros_command(
+            root, raw_dir, target_dir, target_row["target"], target_npools,
+            calibdir=calibration_dir if calibration_access_mode == "calibdir" else None,
+            scale_profile_columns=scale_profile_columns,
+            **detector_options,
+            **reference_options,
+        )
         target_row["log_path"] = str(target_dir / "run.log")
     write_json(output_root / "run_manifest.json", manifest)
 
@@ -459,6 +528,9 @@ def run_parallel_reduction(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Experimental isolated target-level FEROS reduction wrapper.")
+    add_reference_arguments(parser)
+    add_profile_argument(parser)
+    add_detector_arguments(parser)
     parser.add_argument("raw_dir", type=Path, help="Raw FEROS 4k input directory.")
     parser.add_argument("output_root", type=Path, help="Output root under this repo's outputs/ directory.")
     parser.add_argument("--targets", nargs="+", help="Specific OBJECT names to reduce.")
@@ -489,6 +561,16 @@ def main() -> int:
         target_npools_arg=args.target_npools,
         legacy_npools_arg=args.npools,
         calibration_access_mode=args.calibration_access_mode,
+        check_lamp_quality=args.check_lamp_quality,
+        reference_lamp=args.reference_lamp,
+        scale_profile_columns=args.scale_profile_columns,
+        header_readout=args.header_readout,
+        saturation_aware_flats=args.saturation_aware_flats,
+        iers_file=args.iers_file,
+        barycentric_midpoint=args.barycentric_midpoint,
+        direct_wavelength_fit=args.direct_wavelength_fit,
+        constrained_gaussian_fit=args.constrained_gaussian_fit,
+        check_lamp_reliability=args.check_lamp_reliability,
         dry_run=args.dry_run,
     )
 

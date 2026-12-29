@@ -86,6 +86,9 @@ def main() -> int:
         description="Reduce a FEROS night with the validated target-parallel calibration-cache workflow."
     )
     parser.add_argument("raw_dir", type=Path, help="Raw FEROS 4k input directory.")
+    parallel.add_reference_arguments(parser)
+    parallel.add_profile_argument(parser)
+    parallel.add_detector_arguments(parser)
     parser.add_argument(
         "output_root",
         type=Path,
@@ -154,6 +157,16 @@ def main() -> int:
         calibration_npools=calibration_npools,
         target_npools_arg=target_npools,
         calibration_access_mode="calibdir",
+        check_lamp_quality=args.check_lamp_quality,
+        reference_lamp=args.reference_lamp,
+        scale_profile_columns=args.scale_profile_columns,
+        header_readout=args.header_readout,
+        saturation_aware_flats=args.saturation_aware_flats,
+        iers_file=args.iers_file,
+        barycentric_midpoint=args.barycentric_midpoint,
+        direct_wavelength_fit=args.direct_wavelength_fit,
+        constrained_gaussian_fit=args.constrained_gaussian_fit,
+        check_lamp_reliability=args.check_lamp_reliability,
         dry_run=args.dry_run,
     )
 

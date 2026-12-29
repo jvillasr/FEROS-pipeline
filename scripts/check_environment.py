@@ -20,17 +20,13 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ.setdefault("MPLCONFIGDIR", str(REPO_ROOT / ".matplotlib-cache"))
 REQUIRED_DATA_FILES = (
-    *(pathlib.Path("data/xc_masks") / f"{mask}.mas" for mask in ("G2", "K5", "M2")),
     *(pathlib.Path("feros/wavcals") / f"order_{order:02d}.harps.3iwdat" for order in range(8, 34)),
-    pathlib.Path("utils/Correlation/lines2.dat"),
-    pathlib.Path("utils/Correlation/anchos50000.dat"),
 )
 
 
 def add_local_import_paths() -> None:
     for relative_path in (
         "feros",
-        "utils/Correlation",
         "utils/GLOBALutils",
         "utils/OptExtract",
         "utils/CCF",
@@ -69,7 +65,6 @@ def main() -> int:
         "pycurl",
         "PyAstronomy",
         "ferosutils",
-        "correlation",
         "GLOBALutils",
         "Marsh",
         "CCF",

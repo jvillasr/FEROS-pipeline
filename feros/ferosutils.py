@@ -34,7 +34,10 @@ def gauss2(params,x):
 def res_gauss2(params,g,x):
     return g-gauss2(params,x)
 
-def get_RG(h):
+def get_RG(h, header_readout=False):
+    if header_readout:
+        # Validated across all frames by detector.check_readouts.
+        return float(h['ESO DET OUT1 RON']), float(h['ESO DET OUT1 CONAD'])
     if h['HIERARCH ESO DET READ MODE'] == 'normal':
         ron = 5.1
         gain = 3.2
@@ -46,7 +49,7 @@ def get_RG(h):
         gain = 2.7
     return ron,gain
 
-def MedianCombine(ImgList, zero_bo=False, zero='MasterBias.fits'):
+def MedianCombine(ImgList, zero_bo=False, zero='MasterBias.fits', *, header_readout=False):
     """
     Median combine a list of images
     """
@@ -71,7 +74,7 @@ def MedianCombine(ImgList, zero_bo=False, zero='MasterBias.fits'):
 
     #ronoise = factor * h.header['HIERARCH ESO CORA CCD RON'] / np.sqrt(n)
     #gain    = h.header['HIERARCH ESO CORA CCD GAIN']
-    ronoise, gain = get_RG(h.header)
+    ronoise, gain = get_RG(h.header, header_readout)
     ronoise = ronoise/np.sqrt(n)
 
     if (n == 1):
@@ -109,7 +112,7 @@ def OverscanTrim(d):
         newdata[i,:] = d[i,keep:-keep] - overscan[i]
     return newdata
 
-def b_col(d):
+def b_col(d, rejected=None):
     '''
     interpolate across the bad columns
     '''
@@ -154,8 +157,14 @@ def b_col(d):
         if len(I2)>0:
             tck = scipy.interpolate.splrep(ej[I],vec[I],k=1)
             d[i] = scipy.interpolate.splev(ej,tck)
+            if rejected is not None:
+                # Both neighbours contribute to the interpolated flat.
+                rejected[i, I2] |= np.interp(I2, I, rejected[i, I]) > 0
 
     return d
+
+def preprocess_flat(raw, rejected):
+    return b_col(OverscanTrim(raw), rejected)
 
 def gauss(params,x):
     med = params[0]
@@ -300,6 +309,30 @@ def mjd_fromheader(h):
 
     return mjd, mjd0
 
+def summarise_extracted_spectrum(spectrum, target, mjd0, binning):
+    """Record extraction metadata in FITS and the legacy results-table format."""
+    header = spectrum[0].header
+    bjd = header['BJD_TDB'] if 'BJD_TDB' in header else header['MBJD'] + mjd0
+    exposure = header['TEXP (s)']
+    snr_pixels = spectrum['Signal-to-noise ratio'].data[10:11, 1900//binning:2101//binning]
+    snr = np.median(snr_pixels) if snr_pixels.size else np.nan
+    snr_per_resolution = np.nan
+    if np.isfinite(snr):
+        snr = np.around(max(snr, 1.0))
+        snr_per_resolution = np.around(snr * np.sqrt(2.3))
+        header['SNR'] = snr
+        header['SNR_R'] = snr_per_resolution
+    header['INST'] = 'FEROS'
+    header['RESOL'] = '50000'
+    header['PIPELINE'] = 'CERES'
+    header['BJD_OUT'] = bjd
+
+    # Preserve column positions for existing readers. Stellar measurements are missing.
+    return (
+        f"{target:<15} {bjd:18.8f} nan nan nan nan feros ceres 50000 "
+        f"nan nan nan nan nan nan {exposure:6.1f} {snr_per_resolution:4.0f} -\n"
+    )
+
 def Lines_mBack(thar, sd,  thres_rel=3, pl=False):
     """
     Given an extracted ThAr order, return a version where the background has been removed
@@ -308,7 +341,8 @@ def Lines_mBack(thar, sd,  thres_rel=3, pl=False):
 
     # initial background estimate, simple 25% percentile on a 100-pixel filter
     bkg = np.zeros( len(sd) )
-    bkg[L] = scipy.signal.order_filter(thar[L],np.ones(101),25)
+    native_thar = np.asarray(thar[L], dtype=thar.dtype.newbyteorder('='))
+    bkg[L] = scipy.signal.order_filter(native_thar,np.ones(101),25)
     d = thar - bkg
 
     lines = FindLines_simple_sigma(d,sd, thres=thres_rel)

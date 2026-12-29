@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 
 
@@ -22,10 +24,12 @@ def build_root() -> pathlib.Path:
 def run_command(command: list[str], cwd: pathlib.Path, scratch: pathlib.Path) -> None:
     env = os.environ.copy()
     env["TMPDIR"] = str(scratch)
+    env.setdefault("CC", "gcc")
+    env.setdefault("FC", "gfortran")
+    env["FFLAGS"] = f"{env.get('FFLAGS', '')} -ffixed-line-length-none".strip()
     cache = pathlib.Path(env.get("XDG_CACHE_HOME", str(pathlib.Path.home() / ".cache")))
     env.setdefault("MPLCONFIGDIR", str(cache / "feros-pipeline" / "matplotlib"))
-    shown_cwd = cwd.relative_to(REPO_ROOT)
-    print(f"+ {' '.join(command)}  # cwd={shown_cwd}", flush=True)
+    print(f"+ {' '.join(command)}  # cwd={cwd}", flush=True)
     subprocess.run(command, cwd=str(cwd), env=env, check=True)
 
 
@@ -34,21 +38,31 @@ def main() -> int:
     destination.mkdir(parents=True, exist_ok=True)
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="feros-build-", dir=str(destination)))
     print(f"Build work directory: {scratch}", flush=True)
+    marsh_source = REPO_ROOT / "utils" / "OptExtract"
+    ccf_source = REPO_ROOT / "utils" / "CCF"
+    marsh_build = scratch / "marsh"
+    ccf_build = scratch / "ccf"
+    ccf_build.mkdir()
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
     try:
         run_command(
             [sys.executable, "setup.py", "build_ext",
-             "--build-temp", str(scratch / "marsh" / "temp"),
-             "--build-lib", str(scratch / "marsh" / "lib"), "--inplace"],
-            REPO_ROOT / "utils" / "OptExtract",
+             "--build-temp", str(marsh_build / "temp"),
+             "--build-lib", str(marsh_build / "lib")],
+            marsh_source,
             scratch,
         )
+        for name in ("CCF.pyf", "CCF.f"):
+            shutil.copyfile(ccf_source / name, ccf_build / name)
         run_command(
-            [sys.executable, "-m", "numpy.f2py", "-c", "--fcompiler=gnu95",
-             "--f77flags=-ffixed-line-length-none", "--build-dir", str(scratch / "ccf"),
+            [sys.executable, "-m", "numpy.f2py", "-c", "--backend", "meson",
+             "--build-dir", str(ccf_build / "build"),
              "CCF.pyf", "CCF.f"],
-            REPO_ROOT / "utils" / "CCF",
+            ccf_build,
             scratch,
         )
+        shutil.copy2(marsh_build / "lib" / f"Marsh{suffix}", marsh_source)
+        shutil.copy2(ccf_build / f"CCF{suffix}", ccf_source)
     finally:
         print(f"Build work retained for inspection: {scratch}", flush=True)
     return 0
